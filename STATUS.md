@@ -22,7 +22,7 @@ Nothing.
 
 - Submit Milestone 1: compile `deliverables/milestone-1/report.tex` and check it fits in two pages, then upload the PDF, `data/data.md` and `deliverables/milestone-1/data-splits.tar.gz`, and schedule the mentor meeting.
 - Confirm the data choices listed in `docs/decisions.md`: the ten excluded MMLU subjects, the MedQA dev sample, and duplicate detection.
-- Create the GitHub repo `yfyin-ian/cis5300-finetune-gain-dissection` (empty, no README) so this repo can be pushed.
+- Push to `origin` (`yfyin-ian/cis5300-finetune-gain-dissection`); the remote is set up over SSH.
 
 ## Later
 
