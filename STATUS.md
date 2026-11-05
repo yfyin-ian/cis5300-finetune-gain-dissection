@@ -20,7 +20,7 @@ Nothing.
 
 ## Waiting on the user
 
-- Submit Milestone 1: compile `deliverables/milestone-1/report.tex` and check it fits in two pages, then upload the PDF, `data/data.md` and `deliverables/milestone-1/data-splits.tar.gz`, and schedule the mentor meeting.
+- Submit Milestone 1: compile `deliverables/milestone-1/report.tex` and check it fits in two pages, then upload the PDF with `data.md` and `data-splits.tar.gz` from the same directory, and schedule the mentor meeting.
 - Confirm the data choices listed in `docs/decisions.md`: the ten excluded MMLU subjects, the MedQA dev sample, and duplicate detection.
 - Push to `origin` (`yfyin-ian/cis5300-finetune-gain-dissection`); the remote is set up over SSH.
 

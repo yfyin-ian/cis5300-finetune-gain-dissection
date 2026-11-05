@@ -4,11 +4,11 @@ All items are four-option multiple-choice questions with one correct answer. Med
 
 ## Sources
 
-| Dataset | Hugging Face ID | What it is | Role |
+| Dataset | Where we got it | What it is | Role |
 | --- | --- | --- | --- |
-| MedMCQA (Pal et al., 2022) | `openlifescienceai/medmcqa` | Indian medical entrance exam questions (AIIMS, NEET PG), 21 subjects | Fine-tuning; in-domain evaluation |
-| MedQA (Jin et al., 2021) | `GBaker/MedQA-USMLE-4-options` | US medical licensing exam (USMLE) questions, 4-option version | In-domain evaluation |
-| MMLU (Hendrycks et al., 2021) | `cais/mmlu`, config `all` | 57-subject exam questions; we keep the 47 non-medical subjects | Out-of-domain evaluation |
+| MedMCQA (Pal et al., 2022) | [openlifescienceai/medmcqa](https://huggingface.co/datasets/openlifescienceai/medmcqa) on Hugging Face | Indian medical entrance exam questions (AIIMS, NEET PG), 21 subjects | Fine-tuning; in-domain evaluation |
+| MedQA (Jin et al., 2021) | [GBaker/MedQA-USMLE-4-options](https://huggingface.co/datasets/GBaker/MedQA-USMLE-4-options) on Hugging Face | US medical licensing exam (USMLE) questions, 4-option version | In-domain evaluation |
+| MMLU (Hendrycks et al., 2021) | [cais/mmlu](https://huggingface.co/datasets/cais/mmlu), config `all`, on Hugging Face | 57-subject exam questions; we keep the 47 non-medical subjects | Out-of-domain evaluation |
 
 ## Splits
 
@@ -73,11 +73,11 @@ Each item is scored in two formats. In the multiple-choice format the prompt lis
 
 ## Getting the data
 
-The splits are not in git. To rebuild them exactly:
+The full splits are submitted as `data-splits.tar.gz` (20 MB compressed, 63 MB unpacked); unpacking it gives a `splits/` directory with the seven JSONL files above and `stats.json`. The same files can be rebuilt from the sources linked above with the project code (https://github.com/yfyin-ian/cis5300-finetune-gain-dissection); every run produces identical files:
 
 ```bash
 uv sync
 uv run python code/prepare_data.py --out data/splits
 ```
 
-`data/sample/` holds the first 20 lines of each file. The Milestone 1 submission includes the full splits as `data-splits.tar.gz`.
+`data/sample/` in the repository holds the first 20 lines of each file.
