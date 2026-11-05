@@ -20,7 +20,8 @@ Nothing.
 
 ## Waiting on the user
 
-- Submit Milestone 1: compile the report PDF, upload it with `data/data.md` and the data archive, and schedule the mentor meeting.
+- Submit Milestone 1: upload `deliverables/milestone-1/report.pdf`, `data/data.md` and `deliverables/milestone-1/data-splits.tar.gz`, and schedule the mentor meeting.
+- Confirm the data choices listed in `docs/decisions.md`: the ten excluded MMLU subjects, the MedQA dev sample, and duplicate detection.
 - Create the GitHub repo `yfyin-ian/cis5300-finetune-gain-dissection` (empty, no README) so this repo can be pushed.
 
 ## Later
