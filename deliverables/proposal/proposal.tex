@@ -1,0 +1,68 @@
+\documentclass[11pt]{article}
+\usepackage[margin=0.9in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage[authoryear,round]{natbib}
+\usepackage[hidelinks]{hyperref}
+\usepackage{titlesec}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.55em}
+\renewcommand{\arraystretch}{1.25}
+\titleformat{\section}{\large\bfseries}{\thesection}{0.6em}{}
+\titlespacing*{\section}{0pt}{1.0em}{0.35em}
+\hypersetup{pdftitle={Dissecting LLM's performance gain by analyzing fine-tuning weight update}}
+
+\begin{document}
+\begin{center}
+  {\Large\bfseries Dissecting LLM's performance gain by analyzing fine-tuning weight update\par}
+  \vspace{0.6em}
+  {\normalsize CIS 5300 --- Course Project Proposal}
+\end{center}
+\vspace{0.3em}
+
+\section{Motivation and Related Work}
+Fine-tuning large language models (LLMs) on domain-specific question answering (QA) increases model performance, but the source of the improvement is rarely examined. For QA tasks specifically, the performance gain can be decomposed into simple adaptation to the question format and real understanding of the domain knowledge \citep{gu2025olmes}. In the medical domain, \citet{jeong2024medical} found that nearly all medically adapted models fail to outperform their general-purpose base models on medical QA, so the amount of knowledge added by domain understanding is unknown.
+
+Existing work has been done to analyze the weight updates during fine-tuning: \citet{panigrahi2023localization} showed fine-tuning gain is concentrated in a small subset of weight updates. \citet{ilharco2023arithmetic} edited model behavior by adding or subtracting the fine-tuning update, and \citet{nief2026grafting} used grafting to identify components that retrieve facts learned during fine-tuning. These studies do not test what type of ability the identified weights encode. \citet{liao2024medcare} separate format from knowledge in medical models by modifying the training procedure, and state that their method does not decouple the two directly. To address this gap, we apply the weight analysis approach to quantify performance decomposition in LLM fine-tuning.
+
+\section{Research Questions and Evaluation}
+We address two questions. Q1: Does the smallest subset of weights that recovers most of the fine-tuning gain mainly encode answer format or domain knowledge? Q2: Are format and knowledge encoded in separate subsets of weights? The dataset contains multiple-choice questions, with the output being the selected option, scored automatically against the true label. We score each item in two formats: the multiple-choice format (the model outputs a letter) and the cloze format (the model's log-probability of each option's text, with no letters shown). Format learning improves only the multiple-choice score, while knowledge learning also improves the cloze score. We fine-tune Qwen2.5-1.5B \citep{qwen2024qwen25} on the MedMCQA training set \citep{pal2022medmcqa} and evaluate on four sets: in-domain multiple choice \citep[MedMCQA and MedQA,][]{jin2021medqa}, which measures the total gain; in-domain cloze, which measures knowledge; out-of-domain multiple choice \citep[non-medical MMLU subjects,][]{hendrycks2021mmlu}, which measures format; and out-of-domain cloze, which serves as a control.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.29\linewidth} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+ & \textbf{Multiple-choice format} & \textbf{Cloze format} \\
+\midrule
+\textbf{In-domain}\newline MedMCQA, MedQA
+ & Format + Knowledge\newline (total gain)
+ & Knowledge\newline (knowledge gain) \\
+\addlinespace
+\textbf{Out-of-domain}\newline non-medical MMLU
+ & Format\newline (format gain)
+ & Neither\newline control \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Weight Grafting and Gain Recovery}
+In the analysis, we would first find a smallest weight subset $S$ that can explain the most of fine-tuning gain, and add $S$ onto the base model. The main metric is the fraction of gain recovered on each evaluation set, \[
+  \frac{\mathrm{acc}_{\text{grafted}} - \mathrm{acc}_{\text{base}}}
+       {\mathrm{acc}_{\text{fine-tuned}} - \mathrm{acc}_{\text{base}}}.
+\] The format score of $S$ is its recovery on out-of-domain multiple choice, and its knowledge score is its recovery on in-domain cloze. The floor baseline is the base model without fine-tuning, and the strong baseline is magnitude-based grafting \citep{panigrahi2023localization}. We report 95\% paired-bootstrap confidence intervals and split medical results into knowledge-heavy and reasoning-heavy items using the classifier of \citet{thapa2025disentangling}.
+
+\section{Decomposing Format and Knowledge}
+In addition, we will decompose the update to attribute them into domain-knowledge gain vs. format adaptation. We compute first-order importance twice on held-out development items: the out-of-domain multiple-choice loss gives a format ranking, and the in-domain cloze loss gives a knowledge ranking. We graft the top entries of each ranking separately and together, and measure the Jaccard overlap between the two subsets. Separation of the components means that answer format and domain-knowledge are learned separately. We will then check this separation on medical QA tasks. If medical fine-tuning produces little cloze gain, the gap mentioned in \citet{jeong2024medical} can be explained by the fact that most of fine-tuning gain is format instead of domain-knowledge.
+
+% Retain the two references supplied in the proposal but not cited in its body.
+\nocite{clark2018arc,zheng2021casehold}
+\bibliographystyle{plainnat}
+\bibliography{references}
+\end{document}

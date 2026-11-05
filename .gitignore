@@ -18,3 +18,13 @@ sources/
 # Editor and OS
 .DS_Store
 .vscode/
+
+# LaTeX build files
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.fdb_latexmk
+*.fls
+*.synctex.gz

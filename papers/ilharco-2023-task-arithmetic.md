@@ -14,4 +14,4 @@ They define a task vector as fine-tuned weights minus pretrained weights and edi
 
 ## For this project
 
-The weight update θ_ft − θ_pre is the task vector; grafting adds a masked part of it back to the base model. Their results support treating parts of the update as separable edits.
+The weight update $\theta_{\text{ft}} - \theta_{\text{pre}}$ is the task vector; grafting adds a masked part of it back to the base model. Their results support treating parts of the update as separable edits.

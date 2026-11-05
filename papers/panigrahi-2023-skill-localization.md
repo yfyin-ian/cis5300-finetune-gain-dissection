@@ -4,7 +4,7 @@ Abhishek Panigrahi, Nikunj Saunshi, Haoyu Zhao, Sanjeev Arora. ICML 2023, PMLR 2
 
 ## What they did
 
-They fine-tune RoBERTa-base with prompts on 13 classification tasks, mostly from GLUE (SST-2, MR, CR, MPQA, AG News, TREC, Subj, QNLI, SNLI, MNLI, RTE, MRPC, QQP), in 64-shot and 4096-shot settings. A "graft" is a binary mask γ over parameters: the grafted model is γ⊙θ_ft + (1−γ)⊙θ_pre. They learn γ by minimizing task loss under a sparsity budget, starting from the top-s parameters ranked by |θ_ft − θ_pre|. Nothing is retrained after grafting.
+They fine-tune RoBERTa-base with prompts on 13 classification tasks, mostly from GLUE (SST-2, MR, CR, MPQA, AG News, TREC, Subj, QNLI, SNLI, MNLI, RTE, MRPC, QQP), in 64-shot and 4096-shot settings. A "graft" is a binary mask $\gamma$ over parameters: the grafted model is $\gamma \odot \theta_{\text{ft}} + (1-\gamma) \odot \theta_{\text{pre}}$. They learn $\gamma$ by minimizing task loss under a sparsity budget, starting from the top-$s$ parameters ranked by $|\theta_{\text{ft}} - \theta_{\text{pre}}|$. Nothing is retrained after grafting.
 
 ## Results we rely on
 

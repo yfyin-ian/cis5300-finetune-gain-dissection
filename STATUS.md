@@ -4,7 +4,7 @@ Where the project stands. What each piece of code does lives in `docs/requiremen
 
 ## Now
 
-Milestone 1 (due Nov 4, 2026) is written: the report is in `deliverables/milestone-1/`, and the splits are described in `data/data.md`. MedMCQA is split 80/10/10 by question stem; MedQA and non-medical MMLU serve only as evaluation sets.
+Milestone 1 (due Nov 4, 2026) is written: the LaTeX report is in `deliverables/milestone-1/`, and the splits are described in `data/data.md`. MedMCQA is split 80/10/10 by question stem; MedQA and non-medical MMLU serve only as evaluation sets.
 
 ## Next
 
@@ -20,7 +20,7 @@ Nothing.
 
 ## Waiting on the user
 
-- Submit Milestone 1: upload `deliverables/milestone-1/report.pdf`, `data/data.md` and `deliverables/milestone-1/data-splits.tar.gz`, and schedule the mentor meeting.
+- Submit Milestone 1: compile `deliverables/milestone-1/report.tex` and check it fits in two pages, then upload the PDF, `data/data.md` and `deliverables/milestone-1/data-splits.tar.gz`, and schedule the mentor meeting.
 - Confirm the data choices listed in `docs/decisions.md`: the ten excluded MMLU subjects, the MedQA dev sample, and duplicate detection.
 - Create the GitHub repo `yfyin-ian/cis5300-finetune-gain-dissection` (empty, no README) so this repo can be pushed.
 
