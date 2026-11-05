@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Generated data, model files and run outputs
+data/splits/
+*.tar.gz
+checkpoints/
+runs/
+*.safetensors
+*.bin
+
+# Course originals (kept locally, not tracked)
+sources/
+
+# Editor and OS
+.DS_Store
+.vscode/

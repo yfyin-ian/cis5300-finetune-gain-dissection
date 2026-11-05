@@ -1,0 +1,16 @@
+# Decisions
+
+Decisions the user made. When one is overturned, rewrite it and note the date.
+
+## Scope and setup
+
+- The user does all the work; there is no team split for now.
+- The repo is written in English.
+- Model: Qwen2.5-1.5B. Fine-tuning data: MedMCQA.
+
+## Data
+
+- MedMCQA's official test split has no answer key, so the labeled train and validation splits are pooled, deduplicated and re-split 80/10/10. Items sharing a normalized question stem always land in the same split.
+- MedQA (4-option, USMLE) and non-medical MMLU are evaluation-only. MedQA dev is 1,000 items sampled from its official train split; MedQA test is its official test split. MMLU dev and test are its official validation and test splits.
+- "Non-medical MMLU" excludes ten subjects: anatomy, clinical knowledge, college biology, college medicine, high school biology, human aging, medical genetics, nutrition, professional medicine, virology.
+- Evaluation items whose question stem also appears in `medmcqa_train` are removed.
