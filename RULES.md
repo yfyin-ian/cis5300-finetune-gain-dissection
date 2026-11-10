@@ -4,7 +4,7 @@ Only project-specific rules live here. The general way of working is in AGENTS.m
 
 ## Project in one sentence
 
-CIS 5300 (Fall 2026) term project: fine-tune Qwen2.5-1.5B on MedMCQA, then graft subsets of the weight update back onto the base model to measure how much of the gain is answer format and how much is medical knowledge.
+CIS 5300 (Fall 2026) term project: fine-tune Qwen3-1.7B on MedMCQA, then graft subsets of the weight update back onto the base model to measure how much of the gain is answer format and how much is medical knowledge.
 
 ## Language
 
@@ -55,6 +55,8 @@ PYTHONPATH=$(echo ~/.local/share/uv/tools/hypo-workflow/lib/*/site-packages) /us
 ## 分工
 
 The user does all the work for now; agents help where asked.
+
+Writing experiment code and running experiments is delegated to subagents on a cheaper model: Opus by default, Sonnet for mechanical runs. The main agent writes the brief, spot-checks what comes back and reports to the user.
 
 ## Report format
 

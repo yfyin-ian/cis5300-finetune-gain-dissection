@@ -2,7 +2,7 @@
 
 Question: does the smallest subset of the fine-tuning update that recovers most of the gain mainly encode answer format or medical knowledge?
 Current conclusion: none yet; no model has been fine-tuned.
-Next step: fine-tune Qwen2.5-1.5B on `medmcqa_train` and measure the full gain on the four evaluation sets.
+Next step: evaluate the untouched Qwen3-1.7B on the dev sets in both formats, then fine-tune it on `medmcqa_train` and measure the full gain on the four evaluation sets.
 
 ## Method
 

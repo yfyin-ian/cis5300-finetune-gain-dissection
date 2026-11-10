@@ -6,7 +6,13 @@ Decisions the user made. When one is overturned, rewrite it and note the date.
 
 - The user does all the work; there is no team split for now.
 - The repo is written in English.
-- Model: Qwen2.5-1.5B. Fine-tuning data: MedMCQA.
+- Model: Qwen3-1.7B (`Qwen/Qwen3-1.7B`) with thinking mode on. Changed from Qwen2.5-1.5B on Nov 10, 2026; the proposal and the Milestone 1 report name the old model.
+- Fine-tuning data: MedMCQA.
+
+## Evaluation
+
+- The untouched base model is evaluated on every dev set before any fine-tuning.
+- Any benchmark we compare against is evaluated on Qwen3-1.7B as well.
 
 ## Data
 

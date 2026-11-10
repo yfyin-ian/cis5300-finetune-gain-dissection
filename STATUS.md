@@ -4,15 +4,16 @@ Where the project stands. What each piece of code does lives in `docs/requiremen
 
 ## Now
 
-Milestone 1 (due Nov 4, 2026) is written: the LaTeX report is in `deliverables/milestone-1/`, and the splits are described in `data/data.md`. MedMCQA is split 80/10/10 by question stem; MedQA and non-medical MMLU serve only as evaluation sets.
+Milestone 1 is submitted. The data splits are final: MedMCQA is split 80/10/10 by question stem; MedQA and non-medical MMLU serve only as evaluation sets. The model is Qwen3-1.7B with thinking mode on (changed from Qwen2.5-1.5B on Nov 10, 2026); no model has been evaluated or fine-tuned yet.
 
 ## Next
 
-Milestone 2, due Nov 18, 2026:
+Milestone 2, due Nov 18, 2026, in this order:
 
-- Scoring script with gain recovery and paired-bootstrap 95% CIs, plus `scoring.md`.
-- Simple baseline (majority class and random), plus `simple-baseline.md`.
-- Strong baseline: fine-tune Qwen2.5-1.5B on `medmcqa_train`, then magnitude-based grafting (Panigrahi et al., 2023), plus `strong-baseline.md`.
+1. Scoring script with gain recovery and paired-bootstrap 95% CIs, plus `scoring.md`.
+2. Evaluate the untouched Qwen3-1.7B on the dev sets in both formats. Nothing is fine-tuned before these numbers exist.
+3. Simple baseline (majority class and random), plus `simple-baseline.md`.
+4. Strong baseline: fine-tune Qwen3-1.7B on `medmcqa_train`, then magnitude-based grafting (Panigrahi et al., 2023), plus `strong-baseline.md`.
 
 ## Blocked
 
@@ -20,8 +21,6 @@ Nothing.
 
 ## Waiting on the user
 
-- Submit Milestone 1: compile `deliverables/milestone-1/report.tex` and check it fits in two pages, then upload the PDF with `data.md` and `data-splits.tar.gz` from the same directory, and schedule the mentor meeting.
-- Confirm the data choices listed in `docs/decisions.md`: the ten excluded MMLU subjects, the MedQA dev sample, and duplicate detection.
 - Push to `origin` (`yfyin-ian/cis5300-finetune-gain-dissection`); the remote is set up over SSH.
 
 ## Later

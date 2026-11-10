@@ -1,6 +1,6 @@
 # Dissecting the fine-tuning gain on medical QA
 
-CIS 5300 (Fall 2026) term project. Fine-tuning a language model on medical multiple-choice questions raises its score, but the gain mixes two things: learning the answer format and learning medical knowledge. We fine-tune Qwen2.5-1.5B on MedMCQA and graft subsets of the weight update back onto the base model to measure each part.
+CIS 5300 (Fall 2026) term project. Fine-tuning a language model on medical multiple-choice questions raises its score, but the gain mixes two things: learning the answer format and learning medical knowledge. We fine-tune Qwen3-1.7B on MedMCQA and graft subsets of the weight update back onto the base model to measure each part.
 
 Each evaluation item is scored in two formats:
 
