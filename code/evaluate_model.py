@@ -222,6 +222,66 @@ def argmax(values: list[float]) -> int | None:
     return max(range(len(values)), key=lambda i: values[i])
 
 
+def predict(model, tokenizer, items, fmt, batch_size, max_tokens=DEFAULT_MAX_TOKENS, device="cuda"):
+    """Score items in one format; return the prediction rows and format-specific stats."""
+    extra = {}
+    if fmt == "mc":
+        scores = score_mc(model, tokenizer, items, batch_size, max_tokens, device)
+        rows = [{"id": item["id"], "pred": argmax(s), "scores": s} for item, s in zip(items, scores)]
+        # How much probability the model puts on the four letters at all. The
+        # argmax over A-D is taken either way, but a small mass means the model
+        # wanted to start its reply with something other than a letter.
+        masses = sorted(sum(math.exp(v) for v in s) for s in scores)
+        extra["letter_mass_mean"] = sum(masses) / len(masses)
+        extra["letter_mass_median"] = masses[len(masses) // 2]
+    else:
+        raw_scores, scores, fallbacks = score_cloze(model, tokenizer, items, batch_size, max_tokens, device)
+        rows = [
+            {"id": item["id"], "pred": argmax(s), "scores": s, "raw_scores": r}
+            for item, s, r in zip(items, scores, raw_scores)
+        ]
+        extra["tokenization_fallbacks"] = fallbacks
+    return rows, extra
+
+
+def write_predictions(out, items, rows, info: dict, extra: dict) -> dict:
+    """Write the prediction JSONL and its .meta.json, print a summary, return the meta.
+
+    info holds model, split, format, n, batch_size, load_seconds and
+    total_seconds; extra is appended to the meta after the accuracy fields.
+    """
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w") as handle:
+        for row in rows:
+            handle.write(json.dumps(row) + "\n")
+
+    gold = {item["id"]: int(item["answer"]) for item in items}
+    preds = score.load_pred(out, gold)
+    correct = score.correct_vector(gold, preds)
+    low, high = score.bootstrap_ci(correct)
+    pred_counts = Counter("ABCD"[p] if p >= 0 else "none" for p in preds.tolist())
+    meta = {
+        **info,
+        "accuracy": score.accuracy(correct),
+        "ci95": [low, high],
+        "pred_distribution": dict(sorted(pred_counts.items())),
+        **extra,
+    }
+    out.with_name(out.name.removesuffix(".jsonl") + ".meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+
+    fmt = info["format"]
+    print(f"{fmt} {info['split']} n={len(items)}: accuracy {100 * meta['accuracy']:.2f}% "
+          f"(95% CI {100 * low:.2f}-{100 * high:.2f}), {info['total_seconds']:.0f}s total, "
+          f"{info['load_seconds']:.0f}s loading")
+    print(f"predicted letters: {meta['pred_distribution']}")
+    if fmt == "mc":
+        print(f"probability mass on A-D: mean {extra['letter_mass_mean']:.3f}, median {extra['letter_mass_median']:.3f}")
+    else:
+        print(f"cloze tokenization fallbacks: {extra['tokenization_fallbacks']}")
+    return meta
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", required=True, help="Hugging Face model id or local path")
@@ -243,37 +303,10 @@ def main(argv: list[str] | None = None) -> None:
     model, tokenizer = load_model(args.model, args.device)
     load_seconds = time.time() - start
 
-    extra = {}
-    if args.format == "mc":
-        scores = score_mc(model, tokenizer, items, batch_size, args.max_tokens, args.device)
-        rows = [{"id": item["id"], "pred": argmax(s), "scores": s} for item, s in zip(items, scores)]
-        # How much probability the model puts on the four letters at all. The
-        # argmax over A-D is taken either way, but a small mass means the model
-        # wanted to start its reply with something other than a letter.
-        masses = sorted(sum(math.exp(v) for v in s) for s in scores)
-        extra["letter_mass_mean"] = sum(masses) / len(masses)
-        extra["letter_mass_median"] = masses[len(masses) // 2]
-    else:
-        raw_scores, scores, fallbacks = score_cloze(model, tokenizer, items, batch_size, args.max_tokens, args.device)
-        rows = [
-            {"id": item["id"], "pred": argmax(s), "scores": s, "raw_scores": r}
-            for item, s, r in zip(items, scores, raw_scores)
-        ]
-        extra["tokenization_fallbacks"] = fallbacks
+    rows, extra = predict(model, tokenizer, items, args.format, batch_size, args.max_tokens, args.device)
     total_seconds = time.time() - start
 
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("w") as handle:
-        for row in rows:
-            handle.write(json.dumps(row) + "\n")
-
-    gold = {item["id"]: int(item["answer"]) for item in items}
-    preds = score.load_pred(out, gold)
-    correct = score.correct_vector(gold, preds)
-    low, high = score.bootstrap_ci(correct)
-    pred_counts = Counter("ABCD"[p] if p >= 0 else "none" for p in preds.tolist())
-    meta = {
+    info = {
         "model": args.model,
         "split": args.split,
         "format": args.format,
@@ -281,20 +314,8 @@ def main(argv: list[str] | None = None) -> None:
         "batch_size": batch_size,
         "load_seconds": round(load_seconds, 1),
         "total_seconds": round(total_seconds, 1),
-        "accuracy": score.accuracy(correct),
-        "ci95": [low, high],
-        "pred_distribution": dict(sorted(pred_counts.items())),
-        **extra,
     }
-    out.with_name(out.name.removesuffix(".jsonl") + ".meta.json").write_text(json.dumps(meta, indent=2) + "\n")
-
-    print(f"{args.format} {args.split} n={len(items)}: accuracy {100 * meta['accuracy']:.2f}% "
-          f"(95% CI {100 * low:.2f}-{100 * high:.2f}), {total_seconds:.0f}s total, {load_seconds:.0f}s loading")
-    print(f"predicted letters: {meta['pred_distribution']}")
-    if args.format == "mc":
-        print(f"probability mass on A-D: mean {extra['letter_mass_mean']:.3f}, median {extra['letter_mass_median']:.3f}")
-    else:
-        print(f"cloze tokenization fallbacks: {extra['tokenization_fallbacks']}")
+    write_predictions(args.out, items, rows, info, extra)
 
 
 if __name__ == "__main__":

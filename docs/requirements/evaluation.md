@@ -24,11 +24,12 @@ Running the base model on all three dev sets in both formats takes about three m
 ## 牵连
 
 - Fine-tuning imports `code/prompts.py`; changing the prompt means retraining.
+- Grafting scores its models with `predict` and `write_predictions`.
 
 ## 代码
 
 - code/prompts.py: mc_prompt, mc_target, cloze_prompt, cloze_continuations
-- code/evaluate_model.py: load_model, score_mc, score_cloze, cloze_tokens, main
+- code/evaluate_model.py: load_model, score_mc, score_cloze, cloze_tokens, predict, write_predictions, main
 - code/score.py: load_gold, load_pred, bootstrap_ci, paired_diff_ci, recovery_ci, score
 
 ## 测试

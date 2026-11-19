@@ -1,8 +1,8 @@
 # Minimal weight subset
 
 Question: does the smallest subset of the fine-tuning update that recovers most of the gain mainly encode answer format or medical knowledge?
-Current conclusion: none yet; no model has been fine-tuned.
-Next step: evaluate the untouched Qwen3-1.7B on the dev sets in both formats, then fine-tune it on `medmcqa_train` and measure the full gain on the four evaluation sets.
+Current conclusion: magnitude grafting needs 10% of the parameters to recover 91% of the MedMCQA multiple-choice gain (1% recovers 31%), and fine-tuning barely moves medical cloze accuracy, so the planned knowledge score has no usable value yet; see `experiments/2026-11-18-magnitude-grafting/`.
+Next step: decide how to measure knowledge when the medical cloze gain is near zero, then try a learned or importance-ranked mask against the magnitude baseline.
 
 ## Method
 
