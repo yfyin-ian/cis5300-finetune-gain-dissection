@@ -1,0 +1,102 @@
+\documentclass[11pt]{article}
+\usepackage[margin=0.9in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage[authoryear,round]{natbib}
+\usepackage[hidelinks]{hyperref}
+\usepackage{titlesec}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.55em}
+\renewcommand{\arraystretch}{1.15}
+\titleformat{\section}{\large\bfseries}{\thesection}{0.6em}{}
+\titlespacing*{\section}{0pt}{1.0em}{0.35em}
+\hypersetup{pdftitle={Dissecting LLM's performance gain by analyzing fine-tuning weight update: Milestone 2}}
+
+\newcommand{\paratitle}[1]{\textbf{#1}\quad}
+
+\begin{document}
+\begin{center}
+  {\Large\bfseries Dissecting LLM's performance gain by analyzing fine-tuning weight update\par}
+  \vspace{0.6em}
+  {\normalsize CIS 5300 --- Milestone 2: Evaluation and Baselines}
+\end{center}
+\vspace{0.3em}
+
+We fine-tune a language model on medical multiple-choice questions and graft parts of the weight update back onto the base model, to measure how much of the gain is answer format and how much is medical knowledge. Since Milestone 1 we have switched the model to Qwen3-1.7B \citep{qwen2025qwen3}, used with thinking mode off. The data splits are unchanged: MedMCQA \citep{pal2022medmcqa} re-split 80/10/10 for fine-tuning, and MedQA \citep{jin2021medqa} and non-medical MMLU \citep{hendrycks2021mmlu} for evaluation only.
+
+\section{Evaluation}
+
+Every item is scored in two formats \citep{gu2025olmes}. In the \emph{multiple-choice} (MC) format the model sees the question and lettered options and must answer with a letter; its answer is the letter among A--D with the highest next-token log-probability. In the \emph{cloze} format it sees only the question, and its answer is the option text with the highest log-probability per character as a continuation. MC needs both the answer format and the knowledge; cloze needs only the knowledge.
+
+\paratitle{Metrics.} For $n$ items with gold answers $y_i$ and predictions $\hat y_i$, accuracy is $\text{acc} = \frac{1}{n}\sum_i \mathbb{1}[\hat y_i = y_i]$, the standard metric on all three datasets. To compare a grafted model with the base and fine-tuned models on the same items we use the gain recovery of \citet{panigrahi2023localization}:
+\[
+  \text{recovery} = \frac{\text{acc}_{\text{graft}} - \text{acc}_{\text{base}}}{\text{acc}_{\text{ft}} - \text{acc}_{\text{base}}}.
+\]
+A recovery of 1 means the graft keeps the whole fine-tuning gain, and 0 means it is no better than the base model. All intervals are 95\% percentile-bootstrap intervals \citep{efron1993bootstrap} with 10{,}000 resamples. Differences and recoveries use a paired bootstrap: each resample draws item indices once and applies them to every system \citep{koehn2004significance,bergkirkpatrick2012significance}. \texttt{score.py} takes a prediction file and the gold split and prints all of these.
+
+\section{Simple Baseline}
+
+The simple baseline ignores the question. \emph{Majority class} predicts the most frequent answer in the MedMCQA training split (A, 29.3\% of items); \emph{random} picks a letter uniformly.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Test accuracy (\%) & MedMCQA & MedQA & Non-medical MMLU \\
+\midrule
+Majority class (A) & 29.3 [28.6, 29.9] & 27.7 [25.3, 30.2] & 23.0 [22.2, 23.7] \\
+Random & 25.0 [24.3, 25.6] & 25.4 [22.9, 27.7] & 25.1 [24.3, 25.9] \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Strong Baseline: Fine-Tuning and Magnitude Grafting}
+
+\paratitle{Fine-tuning.} We fine-tune all parameters of Qwen3-1.7B for one epoch on the 134{,}580 MedMCQA training questions in the MC format, with the loss on the answer letter and end-of-turn token only (AdamW, learning rate $10^{-5}$, cosine schedule, batch 64; 36 minutes on one A100).
+
+\paratitle{Magnitude grafting.} Following \citet{panigrahi2023localization}, a graft keeps the $k$ entries of the update with the largest absolute value:
+\[
+  \theta_{\text{graft}} = \theta_{\text{pre}} + m \odot (\theta_{\text{ft}} - \theta_{\text{pre}}), \qquad m_j = \mathbb{1}\big[\,|\theta_{\text{ft},j} - \theta_{\text{pre},j}| \text{ is among the top } k\,\big],
+\]
+ranked over all 1.72B parameters. Panigrahi et al.\ start from this mask before learning a better one, so it is the baseline our own masks must beat. We tried $k$ = 0.001\%, 0.01\%, 0.1\%, 1\% and 10\% of the parameters on the dev splits. The test budget was fixed by a rule chosen before any run: the smallest budget that recovers at least 90\% of the MedMCQA dev MC gain. That was 10\%.
+
+\begin{center}
+\small
+\begin{tabular}{@{}llccc@{}}
+\toprule
+Test set & Format & Base & Fine-tuned & Graft, 10\% (recovery) \\
+\midrule
+MedMCQA & MC & 46.1 & 66.0 & 64.2 \; (0.91 [0.89, 0.93]) \\
+ & Cloze & 32.9 & 33.1 & 33.5 \\
+MedQA & MC & 42.7 & 51.3 & 51.2 \; (0.99 [0.81, 1.25]) \\
+ & Cloze & 32.4 & 31.3 & 32.6 \\
+Non-medical MMLU & MC & 52.5 & 59.2 & 60.0 \; (1.11 [1.03, 1.21]) \\
+ & Cloze & 37.8 & 39.8 & 39.7 \; (0.95 [0.74, 1.25]) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Test accuracy in percent. The medical cloze gains are within noise ($+0.3$ [$-0.4$, $+0.9$] and $-1.0$ [$-3.3$, $+1.3$] points), so their recovery is undefined in practice and omitted.
+
+On the MedMCQA dev split, MC recovery is 0.00, 0.00, 0.06, 0.31 and 0.91 for the five budgets.
+
+\paratitle{Findings.}
+\begin{itemize}
+  \item \textbf{Fine-tuning helps non-medical MC.} It raises MC accuracy by 19.9 points on MedMCQA, 8.6 on MedQA and 6.7 on non-medical MMLU, which it never trained on.
+  \item \textbf{Medical cloze barely moves}, so on these sets the gain shows up only in the MC format.
+  \item \textbf{The update is not sparse in the sense Panigrahi et al.\ report.} They recover 95\% of the gain with 0.01\% of RoBERTa-base's parameters; here 0.01\% recovers nothing and 10\% is needed for 91\%. Their tasks, model and learned masks differ from ours, but the gap is three orders of magnitude.
+  \item \textbf{Small grafts do change the model; MC accuracy just doesn't see it.} At 0.1\%, the probability the model puts on the four letters rises from 0.84 to 0.99 on MedMCQA dev, yet MC accuracy hardly moves, because MC scoring only compares the letters with each other. The entries with the largest updates sit in output-embedding rows of tokens that compete with the letters (``\,A'', ``AAA'', ``BAD'').
+\end{itemize}
+
+\paratitle{Next steps.} Because the medical cloze gain is near zero, recovery on medical cloze cannot serve as our knowledge score. For Milestone 3 we will measure knowledge differently, and compare a learned or importance-ranked mask against this magnitude baseline at small budgets.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+\end{document}
