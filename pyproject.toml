@@ -4,7 +4,11 @@ version = "0.1.0"
 description = "CIS 5300 term project: split the fine-tuning gain on medical QA into format and knowledge by grafting weight subsets"
 requires-python = ">=3.10"
 dependencies = [
+  "accelerate>=1.15.0",
   "datasets>=3.0",
+  "torch>=2.14.1",
+  "transformers>=5.20.2",
+  "trl>=1.14.2",
 ]
 
 [dependency-groups]
