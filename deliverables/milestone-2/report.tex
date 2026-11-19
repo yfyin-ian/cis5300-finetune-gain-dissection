@@ -95,7 +95,7 @@ On the MedMCQA dev split, MC recovery is 0.00, 0.00, 0.06, 0.31 and 0.91 for the
   \item \textbf{Small grafts do change the model; MC accuracy just doesn't see it.} At 0.1\%, the probability the model puts on the four letters rises from 0.84 to 0.99 on MedMCQA dev, yet MC accuracy hardly moves, because MC scoring only compares the letters with each other. The entries with the largest updates sit in output-embedding rows of tokens that compete with the letters (``\,A'', ``AAA'', ``BAD'').
 \end{itemize}
 
-\paratitle{Next steps.} Because the medical cloze gain is near zero, recovery on medical cloze cannot serve as our knowledge score. For Milestone 3 we will measure knowledge differently, and compare a learned or importance-ranked mask against this magnitude baseline at small budgets.
+\paratitle{Next steps.} Because the medical cloze gain is near zero, recovery on medical cloze cannot serve as our knowledge score. For Milestone 3 we will measure knowledge differently, and compare a learned or importance-ranked mask against this magnitude baseline at small budgets. We also checked what turning thinking off costs. When the base model generates its answer with thinking on, it scores 6.7--12.8 points higher on dev than our log-probability letter score, mostly on questions that need calculation. Grafting needs the per-item log-probability score, so the main experiments stay with thinking off.
 
 \bibliographystyle{plainnat}
 \bibliography{references}
