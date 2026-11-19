@@ -4,7 +4,7 @@ Where the project stands. What each piece of code does lives in `docs/requiremen
 
 ## Now
 
-Milestone 1 is submitted. The data splits are final: MedMCQA is split 80/10/10 by question stem; MedQA and non-medical MMLU serve only as evaluation sets. The model is Qwen3-1.7B with thinking mode on (changed from Qwen2.5-1.5B on Nov 10, 2026); no model has been evaluated or fine-tuned yet.
+Milestone 1 is submitted. The data splits are final: MedMCQA is split 80/10/10 by question stem; MedQA and non-medical MMLU serve only as evaluation sets. The model is Qwen3-1.7B with thinking mode off (thinking turned off on Nov 18, 2026); no model has been evaluated or fine-tuned yet.
 
 ## Next
 

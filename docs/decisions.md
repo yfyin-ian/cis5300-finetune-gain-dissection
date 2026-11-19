@@ -6,7 +6,7 @@ Decisions the user made. When one is overturned, rewrite it and note the date.
 
 - The user does all the work; there is no team split for now.
 - The repo is written in English.
-- Model: Qwen3-1.7B (`Qwen/Qwen3-1.7B`) with thinking mode on. Changed from Qwen2.5-1.5B on Nov 10, 2026; the proposal and the Milestone 1 report name the old model.
+- Model: Qwen3-1.7B (`Qwen/Qwen3-1.7B`) with thinking mode off. Changed from Qwen2.5-1.5B on Nov 10, 2026; the proposal and the Milestone 1 report name the old model. Thinking mode was on until Nov 18, 2026.
 - Fine-tuning data: MedMCQA.
 
 ## Evaluation
