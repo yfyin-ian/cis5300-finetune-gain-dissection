@@ -28,3 +28,6 @@ sources/
 *.fdb_latexmk
 *.fls
 *.synctex.gz
+
+# Personal session-resume script
+rc-resume.sh
