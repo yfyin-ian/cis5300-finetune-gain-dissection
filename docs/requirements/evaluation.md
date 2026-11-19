@@ -11,6 +11,8 @@ Both formats score log-probabilities; nothing is generated.
 
 Running the base model on all three dev sets in both formats takes about three minutes on one A100.
 
+`code/generate_answers.py` is the generate-and-parse alternative, used so far only as a reference on the base model. The model gets the same question and options, is asked to end with `Answer: X`, and generates with thinking on or off at Qwen's recommended sampling settings. The parser takes the last `Answer: X` after `</think>`, then falls back to "answer is X" and to a reply that is a single letter; anything else is null and counts as wrong. Its own decode loop drops finished rows from the batch; with thinking on, one dev set takes 11-17 minutes on one A100.
+
 ## 规则
 
 - Fine-tuning and evaluation build the multiple-choice prompt with the same function, `prompts.mc_prompt`.
@@ -28,7 +30,8 @@ Running the base model on all three dev sets in both formats takes about three m
 
 ## 代码
 
-- code/prompts.py: mc_prompt, mc_target, cloze_prompt, cloze_continuations
+- code/prompts.py: mc_prompt, mc_target, cloze_prompt, cloze_continuations, mc_generation_message
+- code/generate_answers.py: parse_answer, sample_items, generation_prompt, run_loop, main
 - code/evaluate_model.py: load_model, score_mc, score_cloze, cloze_tokens, predict, write_predictions, main
 - code/score.py: load_gold, load_pred, bootstrap_ci, paired_diff_ci, recovery_ci, score
 
@@ -37,7 +40,8 @@ Running the base model on all three dev sets in both formats takes about three m
 - tests/test_prompts.py
 - tests/test_evaluate_model.py
 - tests/test_score.py
+- tests/test_generate_answers.py
 
 ## 未定
 
-- Generating an answer and parsing the letter, instead of scoring letter log-probabilities, with thinking on or off.
+- Whether to move the project to thinking on. On the base model, thinking-on generation beats the log-prob letter by 6.7-12.8 points on dev (`research/minimal-weight-subset/experiments/2026-11-18-thinking-reference/`), but grafting needs a per-item score that thinking-on generation does not give, and fine-tuning with thinking on needs reasoning traces as targets.

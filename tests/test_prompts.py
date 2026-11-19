@@ -76,3 +76,11 @@ def test_mc_prompt_with_qwen_template_ends_with_empty_think_block_and_letters_ar
         joint = tokenizer.encode(prompt + letter, add_special_tokens=False)
         assert joint[: len(prompt_ids)] == prompt_ids
         assert len(joint) == len(prompt_ids) + 1
+
+
+def test_mc_generation_message_shows_the_same_question_and_options_with_its_own_instruction():
+    generation = prompts.mc_generation_message(ITEM).splitlines()
+    scoring = prompts.mc_user_message(ITEM).splitlines()
+    assert generation[0] == prompts.MC_GENERATION_INSTRUCTION
+    assert "Answer: X" in generation[0]
+    assert generation[1:] == scoring[1:]

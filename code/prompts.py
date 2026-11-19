@@ -53,3 +53,21 @@ def cloze_prompt(item: dict) -> str:
 def cloze_continuations(item: dict) -> list[str]:
     """The four option texts as continuations of the cloze prompt."""
     return [" " + option.strip() for option in item["options"]]
+
+
+MC_GENERATION_INSTRUCTION = (
+    "Answer the following multiple-choice question. "
+    "End your reply with a line of the form 'Answer: X', "
+    "where X is the letter of the correct option."
+)
+
+
+def mc_generation_message(item: dict) -> str:
+    """User turn for generating an answer and parsing the letter.
+
+    Same question and lettered options as mc_user_message; only the instruction
+    differs, asking for a reply that ends in "Answer: X".
+    """
+    lines = [MC_GENERATION_INSTRUCTION, "", f"Question: {item['question']}"]
+    lines += [f"{letter}. {option}" for letter, option in zip(LETTERS, item["options"])]
+    return "\n".join(lines)
