@@ -71,13 +71,3 @@ Each item is scored in two formats. In the multiple-choice format the prompt lis
 | `medmcqa_test`, `medqa_test` | Format + knowledge (total gain) | Knowledge |
 | `mmlu_nonmed_test` | Format | Neither (control) |
 
-## Getting the data
-
-The full splits are submitted as `data-splits.tar.gz` (20 MB compressed, 63 MB unpacked); unpacking it gives a `splits/` directory with the seven JSONL files above and `stats.json`. The same files can be rebuilt from the sources linked above with the project code (https://github.com/yfyin-ian/cis5300-finetune-gain-dissection); every run produces identical files:
-
-```bash
-uv sync
-uv run python code/prepare_data.py --out data/splits
-```
-
-`data/sample/` in the repository holds the first 20 lines of each file.
