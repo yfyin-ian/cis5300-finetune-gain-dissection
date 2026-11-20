@@ -12,7 +12,7 @@ Milestone 2's work is done and its course files are written in `deliverables/mil
 
 ## Next
 
-1. Submit Milestone 2: compile `report.tex`, copy `code/score.py` and `code/simple_baseline.py` (as `simple-baseline.py`) plus the strong-baseline code into `deliverables/milestone-2/`, and upload.
+1. Submit Milestone 2: compile `report.tex` and upload `deliverables/milestone-2/`, which now holds the code copies.
 2. Milestone 3 (Dec 7, 2026): one extension, a learned or importance-ranked mask against the magnitude baseline, and draft slides.
 
 ## Waiting on the user
@@ -20,7 +20,6 @@ Milestone 2's work is done and its course files are written in `deliverables/mil
 - How to measure knowledge now that the medical cloze gain is near zero, so medical cloze recovery has no usable value.
 - Whether to stay with thinking off. Grafting needs per-item log-probability scores; fine-tuning with thinking on would need reasoning traces.
 - Whether to retrain on the answer letter alone; the current target also includes `<|im_end|>`, a format change the letter score does not see.
-- Push to `origin` (`yfyin-ian/cis5300-finetune-gain-dissection`); the remote is set up over SSH.
 
 ## Later
 

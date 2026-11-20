@@ -31,6 +31,8 @@ A recovery of 1 means the system keeps the whole gain of fine-tuning; 0 means it
 
 ## Usage
 
+The script is `score.py` in this folder, a copy of `code/score.py` in the repository. It needs only NumPy. Run from the repository root:
+
 Accuracy of one system:
 
 ```bash

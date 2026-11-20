@@ -19,7 +19,7 @@ Panigrahi et al. start from this mask before learning a better one; it is the ba
 
 ## Usage
 
-Run from the repository root. Each command writes prediction files that `score.py` reads.
+The code is `finetune.py`, `evaluate_model.py`, `graft.py` and `prompts.py` in this folder, copies of `code/` in the repository; they import each other, so keep them together. Run from the repository root. Each command writes prediction files that `score.py` reads.
 
 ```bash
 # 1. Fine-tune (one A100, about 36 minutes)
