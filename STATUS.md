@@ -8,12 +8,12 @@ Milestone 2 is submitted; its files in `deliverables/milestone-2/` are frozen.
 
 - Fine-tuning Qwen3-1.7B (thinking off) on MedMCQA raises multiple-choice test accuracy from 46.1 to 66.0 on MedMCQA, from 42.7 to 51.3 on MedQA and from 52.5 to 59.2 on non-medical MMLU. Medical cloze accuracy does not move.
 - Magnitude grafting recovers 91% of the MedMCQA gain at 10% of the parameters and 31% at 1%; see `research/minimal-weight-subset/`.
-- In the setting of Panigrahi et al. (2023), SGD fine-tuning with the embedding, LM head and final norm frozen reaches 62.4 on MedMCQA test (62.9 dev). No sparse graft keeps 95% of that accuracy: magnitude grafts up to 1% of the transformer blocks score at or below the base model on dev, and their learned mask (47,125 entries, 0.0033% of the blocks) scores 39.5 on test against 46.1 for the base model, because it learns the answer format and loses the letter choice; see `research/minimal-weight-subset/experiments/2026-12-08-panigrahi-setting/`.
+- In the setting of Panigrahi et al. (2023), SGD fine-tuning with the embedding, LM head and final norm frozen reaches 62.4 on MedMCQA test (62.9 dev). No sparse graft keeps 95% of that accuracy: magnitude grafts up to 1% of the transformer blocks score at or below the base model on dev, and their learned mask (47,125 entries, 0.0033% of the blocks) scores 39.5 on test against 46.1 for the base model, because our fine-tuning loss lets it learn the answer format and lose the letter choice. With their letters-only loss the masks from 0.01% and 0.1% of the blocks reach 49.1-49.2 on dev (ratio 0.78, recovery 0.15-0.16) and the one from 0.001% collapses to 28.9; see `research/minimal-weight-subset/experiments/2026-12-08-panigrahi-setting/`.
 - With thinking on, the base model scores 6.7-12.8 points higher on dev than our log-prob letter score.
 
 ## Next
 
-1. Decide what the Panigrahi-setting result means for Milestone 3: it corrects the Milestone 2 comparison (their 0.01% does not carry over to Qwen3-1.7B on MedMCQA), and it shows their learned mask optimizing the `<|im_end|>` format term of our loss.
+1. Decide what the Panigrahi-setting result means for Milestone 3: it corrects the Milestone 2 comparison (their 0.01% does not carry over to Qwen3-1.7B on MedMCQA), and it shows their learned mask optimizing whatever the loss rewards first: the `<|im_end|>` format term of our loss, or the base model's overconfidence among the letters under theirs.
 2. Milestone 3 (Dec 7, 2026): one extension and draft slides.
 
 ## Waiting on the user
