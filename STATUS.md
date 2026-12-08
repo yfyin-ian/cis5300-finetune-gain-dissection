@@ -16,6 +16,7 @@ Milestone 2 is submitted; its files in `deliverables/milestone-2/` are frozen.
 
 ## Waiting on the user
 
+- Which Milestone 3 run comes first. Candidates, cheapest first: rank over the transformer blocks only, leaving the tied embedding / LM head at base values; rank within each tensor instead of over the whole model; learn the mask from the magnitude start, as Panigrahi et al. (2023) do; retrain with SGD or with an L1 penalty on the weight movement. The first two need no retraining. Details of their method are in `papers/panigrahi-2023-skill-localization.md`.
 - How to measure knowledge now that the medical cloze gain is near zero, so medical cloze recovery has no usable value.
 - Whether to stay with thinking off. Grafting needs per-item log-probability scores; fine-tuning with thinking on would need reasoning traces.
 - Whether to retrain on the answer letter alone; the current target also includes `<|im_end|>`, a format change the letter score does not see.
