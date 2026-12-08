@@ -28,9 +28,12 @@ The rounded mask with the best train + dev accuracy is kept (strict
 improvement; gamma_base itself, logged as step 0, is not a candidate). Its size
 is whatever the steps made it, not the budget.
 
-The task loss is the fine-tuning loss of code/finetune.py: cross-entropy on the
-gold letter and <|im_end|> after the multiple-choice prompt, fp32 weights with
-bf16 autocast. S and the update are fp32.
+The task loss (--task-loss) is by default the fine-tuning loss of
+code/finetune.py: cross-entropy on the gold letter and <|im_end|> after the
+multiple-choice prompt. "letters" is cross-entropy over the four logits of the
+A-D tokens at the answer position only, the analogue of the label-word loss of
+their GPT-2 runs. fp32 weights with bf16 autocast; S and the update are fp32.
+Every step's log line carries the dev accuracy of gamma_base alone (step 0).
 
 GPU memory on Qwen3-1.7B (1,409,408,000 eligible entries): the fp32 working
 model (6.9 GB), the bf16 base model, which also serves as theta_pre, and a bf16
@@ -103,6 +106,31 @@ def base_mask(deltas: dict[str, torch.Tensor], fraction: float) -> tuple[dict[st
     return masks, info
 
 
+def letter_loss(model, batch: dict, num_items: int | None = None):
+    """Cross-entropy over the four logits of A-D at the answer position, nothing on <|im_end|>.
+
+    The analogue of the label-word loss of Panigrahi et al.'s GPT-2 runs. Rows
+    are left-padded as in finetune.completion_loss, so the logits at position
+    -3 predict the letter. Returns (loss, outputs, per-row losses [rows, 1],
+    letter correct [rows]); the loss is the sum over rows divided by num_items
+    (default: the number of rows).
+    """
+    import torch.nn.functional as F
+
+    outputs = model(
+        input_ids=batch["input_ids"],
+        attention_mask=batch["attention_mask"],
+        position_ids=batch["position_ids"],
+        logits_to_keep=3,
+        use_cache=False,
+    )
+    letters = outputs.logits[:, 0, finetune.LETTER_IDS].float()
+    target = batch["labels"][:, -2] - finetune.LETTER_IDS[0]
+    per_row = F.cross_entropy(letters, target, reduction="none")
+    loss = per_row.sum() / (num_items if num_items is not None else len(per_row))
+    return loss, outputs, per_row.detach().unsqueeze(1), letters.argmax(-1) == target
+
+
 class MaskLearner:
     """Holds theta_pre, theta_ft, gamma_base and S for the eligible tensors of a model."""
 
@@ -153,17 +181,22 @@ class MaskLearner:
             self.params[n].copy_(self.pre_f(n) + gamma * self.delta(n))
 
     def task_gradient(self, examples: list[dict], pad_id: int, micro_batch: int, device,
-                      autocast: bool = True) -> dict:
-        """Accumulate in p.grad the gradient of the mean completion loss over examples."""
+                      autocast: bool = True, task_loss: str = "completion") -> dict:
+        """Accumulate in p.grad the gradient of the mean task loss over examples.
+
+        task_loss "completion": the fine-tuning loss, mean over the letter and
+        <|im_end|> tokens; "letters": letter_loss, mean over the examples.
+        """
         self.model.zero_grad(set_to_none=True)
-        n_tokens = 2 * len(examples)
+        n_tokens = (2 if task_loss == "completion" else 1) * len(examples)
+        loss_fn = finetune.completion_loss if task_loss == "completion" else letter_loss
         loss_sum, correct = 0.0, 0
         ctx = torch.autocast(device_type=torch.device(device).type, dtype=torch.bfloat16) if autocast else nullcontext()
         for start in range(0, len(examples), micro_batch):
             batch = finetune.collate_left_padded(examples[start: start + micro_batch], pad_id)
             batch = {k: v.to(device) for k, v in batch.items()}
             with ctx:
-                loss, _, per_token, letter_correct = finetune.completion_loss(self.model, batch, n_tokens)
+                loss, _, per_token, letter_correct = loss_fn(self.model, batch, n_tokens)
             loss.backward()
             loss_sum += float(per_token.sum())
             correct += int(letter_correct.sum())
@@ -185,10 +218,10 @@ class MaskLearner:
             self.params[n].copy_(self.pre_f(n))
 
     def step(self, examples: list[dict], pad_id: int, micro_batch: int, lr: float, device,
-             autocast: bool = True) -> dict:
+             autocast: bool = True, task_loss: str = "completion") -> dict:
         """One mask step on examples; the model is left at theta_pre."""
         self.load_soft_graft()
-        stats = self.task_gradient(examples, pad_id, micro_batch, device, autocast)
+        stats = self.task_gradient(examples, pad_id, micro_batch, device, autocast, task_loss)
         self.update_scores(lr)
         self.restore_base()
         return stats
@@ -256,6 +289,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--lr", type=float, default=1e7)
     parser.add_argument("--examples-per-step", type=int, default=1024)
+    parser.add_argument("--task-loss", choices=["completion", "letters"], default="completion",
+                        help="completion: the fine-tuning loss (letter and <|im_end|>); "
+                             "letters: cross-entropy over the A-D logits at the answer position")
     parser.add_argument("--micro-batch", type=int, default=8, help="sequences per forward pass of the gradient")
     parser.add_argument("--sigmoid-bias", type=float, default=SIGMOID_BIAS)
     parser.add_argument("--train", default="data/splits/medmcqa_train.jsonl")
@@ -321,8 +357,10 @@ def main(argv: list[str] | None = None) -> None:
         log = log_path.open("w")
         masks = learner.rounded()
         tr, dev = score_rounded(masks)
-        row = {"step": 0, **learner.mask_stats(masks), "train_acc": tr, "dev_acc": dev,
-               "note": "gamma_base, not a candidate", "seconds": round(time.time() - start, 1)}
+        base_dev = dev
+        row = {"step": 0, **learner.mask_stats(masks), "train_acc": tr, "dev_acc": dev, "gamma_base_dev_acc": dev,
+               "note": "gamma_base, not a candidate", "task_loss": args.task_loss,
+               "seconds": round(time.time() - start, 1)}
         log.write(json.dumps(row) + "\n")
         log.flush()
         print(json.dumps(row), flush=True)
@@ -332,13 +370,15 @@ def main(argv: list[str] | None = None) -> None:
         for step in range(1, args.steps + 1):
             t0 = time.time()
             draw = torch.randperm(len(examples), generator=pick)[:n].tolist()
-            stats = learner.step([examples[i] for i in draw], tokenizer.pad_token_id, args.micro_batch, args.lr, device)
+            stats = learner.step([examples[i] for i in draw], tokenizer.pad_token_id, args.micro_batch, args.lr, device,
+                                 task_loss=args.task_loss)
             masks = learner.rounded()
             tr, dev = score_rounded(masks)
             if tr + dev > best_score:
                 best_score, best_step = tr + dev, step
                 best = {k: v.cpu() for k, v in masks.items()}
             row = {"step": step, **stats, **learner.mask_stats(masks), "train_acc": tr, "dev_acc": dev,
+                   "gamma_base_dev_acc": base_dev,
                    "best_step": best_step, "seconds": round(time.time() - t0, 1),
                    "peak_mem_gb": round(torch.cuda.max_memory_allocated() / 2**30, 1) if device.startswith("cuda") else None}
             log.write(json.dumps(row) + "\n")
@@ -350,6 +390,7 @@ def main(argv: list[str] | None = None) -> None:
         masks = {k: v.to(device) for k, v in best.items()}
         info = {"base": args.base, "ft": args.ft, "eligible": args.eligible, "gamma_base": learner.base_info,
                 "steps": args.steps, "lr": args.lr, "examples_per_step": n, "seed": args.seed,
+                "task_loss": args.task_loss, "gamma_base_dev_acc": base_dev,
                 "best_step": best_step, "best_train_plus_dev": best_score,
                 "size": sum(int(m.sum()) for m in masks.values()),
                 "learn_seconds": round(time.time() - start, 1)}

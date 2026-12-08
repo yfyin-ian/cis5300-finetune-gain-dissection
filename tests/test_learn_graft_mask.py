@@ -148,3 +148,44 @@ def test_mask_stats_and_save_load_roundtrip(tmp_path):
     assert info == {"x": 1}
     for n in masks:
         assert torch.equal(loaded[n], masks[n])
+
+
+def test_letters_loss_is_cross_entropy_over_the_four_letter_logits_only():
+    learner, model, _ = make_learner(fraction=0.1)
+    examples = fake_examples(6)
+    batch = lgm.finetune.collate_left_padded(examples, 0)
+    loss, outputs, per_row, correct = lgm.letter_loss(model, batch)
+    logits = outputs.logits[:, 0, 32:36].float()
+    target = batch["labels"][:, -2] - 32
+    torch.testing.assert_close(loss, torch.nn.functional.cross_entropy(logits, target))
+    assert per_row.shape == (6, 1)
+    assert correct.tolist() == (logits.argmax(-1) == target).tolist()
+    # Changing the <|im_end|> label leaves the letters loss unchanged.
+    batch2 = dict(batch, labels=batch["labels"].clone())
+    batch2["labels"][:, -1] = 5
+    torch.testing.assert_close(lgm.letter_loss(model, batch2)[0], loss)
+
+
+def test_letters_step_equals_autograd_gradient_of_the_letters_loss_wrt_S():
+    learner, model, _ = make_learner(fraction=0.1)
+    examples = fake_examples(10)
+    with torch.no_grad():
+        for n in learner.names:
+            learner.scores[n].uniform_(6.0, 14.0)
+    before = {n: learner.scores[n].clone() for n in learner.names}
+    lr = 0.5
+    learner.step(examples, pad_id=0, micro_batch=4, lr=lr, device="cpu", autocast=False, task_loss="letters")
+    s_leaf = {n: before[n].clone().requires_grad_(True) for n in learner.names}
+    params = {n: learner.pre[n] + lgm.soft_mask(learner.gamma_base[n], s_leaf[n]) * learner.delta(n)
+              for n in learner.names}
+    batch = lgm.finetune.collate_left_padded(examples, 0)
+    outputs = torch.func.functional_call(
+        model, params,
+        kwargs=dict(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"],
+                    position_ids=batch["position_ids"], logits_to_keep=3, use_cache=False),
+        strict=False,
+    )
+    loss = torch.nn.functional.cross_entropy(outputs.logits[:, 0, 32:36].float(), batch["labels"][:, -2] - 32)
+    grads = torch.autograd.grad(loss, [s_leaf[n] for n in learner.names])
+    for n, g in zip(learner.names, grads):
+        torch.testing.assert_close(learner.scores[n], before[n] - lr * g, rtol=1e-4, atol=1e-6)
