@@ -56,7 +56,7 @@ PYTHONPATH=$(echo ~/.local/share/uv/tools/hypo-workflow/lib/*/site-packages) /us
 
 The user does all the work for now; agents help where asked.
 
-Writing experiment code and running experiments is delegated to subagents on a cheaper model: Opus by default, Sonnet for mechanical runs. The main agent writes the brief, spot-checks what comes back and reports to the user.
+The main agent (Fable) plans and an Opus subagent implements. The main agent reads the sources, decides what changes and writes the plan as the subagent's brief: what to do, what counts as done and what not to touch. The Opus subagent writes the code, runs the experiments and edits the documents; mechanical runs go to Sonnet. The main agent spot-checks what comes back against the sources and reports to the user.
 
 ## Report format
 
