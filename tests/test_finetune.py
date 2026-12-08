@@ -82,3 +82,69 @@ def test_collator_left_pads_and_puts_completion_last(tokenizer):
     # Only the last two positions of each row carry labels.
     assert (batch["labels"][:, :-2] == -100).all()
     assert batch["labels"][:, -2:].tolist() == [[33, 151645], [35, 151645]]
+
+
+def tiny_qwen3():
+    import torch
+
+    config = transformers.Qwen3Config(
+        vocab_size=64, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=8, tie_word_embeddings=True,
+    )
+    torch.manual_seed(0)
+    return transformers.Qwen3ForCausalLM(config).float()
+
+
+def test_blocks_only_freezes_the_tied_embedding_and_final_norm():
+    model = tiny_qwen3()
+    frozen = finetune.freeze_outside_blocks(model)
+    assert frozen == ["model.embed_tokens.weight", "model.norm.weight"]
+    assert model.lm_head.weight is model.model.embed_tokens.weight
+    assert all(p.requires_grad == n.startswith("model.layers.") for n, p in model.named_parameters())
+
+
+def test_weight_decay_skips_norm_weights():
+    model = tiny_qwen3()
+    finetune.freeze_outside_blocks(model)
+    groups = finetune.decay_groups(model)
+    assert all(n.endswith("_proj.weight") for n in groups["decay"])
+    assert groups["no_decay"] and all("norm" in n for n in groups["no_decay"])
+    assert len(groups["decay"]) == 2 * 7  # q, k, v, o, gate, up, down per layer
+
+
+def test_default_arguments_reproduce_the_adamw_run(tmp_path):
+    args = finetune.parse_args(["--train", "t", "--eval", "e", "--out", "o"])
+    ta = finetune.training_arguments(args, tmp_path, steps_per_epoch=2103)
+    assert (ta.optim, ta.lr_scheduler_type, ta.warmup_steps, ta.learning_rate, ta.weight_decay) == (
+        "adamw_torch", "cosine", 64, 1e-5, 0.0)
+    assert ta.max_grad_norm == 1.0 and ta.bf16
+    args = finetune.parse_args(["--train", "t", "--eval", "e", "--out", "o", "--optimizer", "sgd", "--lr", "1e-2"])
+    ta = finetune.training_arguments(args, tmp_path, steps_per_epoch=2103)
+    assert (ta.optim, ta.lr_scheduler_type, ta.warmup_steps) == ("sgd", "constant", 0)
+
+
+def test_sgd_training_never_changes_frozen_tensors(tmp_path):
+    import torch
+
+    model = tiny_qwen3()
+    finetune.freeze_outside_blocks(model)
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
+    examples = []
+    for i in range(8):
+        ids = [(7 * i + j) % 60 for j in range(6)] + [32 + i % 4, 63]
+        examples.append({"input_ids": ids, "labels": [-100] * 6 + ids[-2:]})
+    args = finetune.parse_args(["--train", "t", "--eval", "e", "--out", "o", "--optimizer", "sgd", "--lr", "0.5",
+                                "--weight-decay", "1e-4", "--batch-size", "4", "--micro-batch", "4",
+                                "--max-steps", "3"])
+    ta = finetune.training_arguments(args, tmp_path, 2, bf16=False, use_cpu=True, eval_strategy="no",
+                                     dataloader_num_workers=0)
+    trainer = finetune.make_trainer_class()(
+        model=model, args=ta, train_dataset=examples,
+        data_collator=lambda batch: finetune.collate_left_padded(batch, 0),
+    )
+    trainer.train()
+    after = dict(model.named_parameters())
+    assert torch.equal(after["model.embed_tokens.weight"], before["model.embed_tokens.weight"])
+    assert torch.equal(after["model.norm.weight"], before["model.norm.weight"])
+    assert not torch.equal(after["model.layers.0.mlp.up_proj.weight"], before["model.layers.0.mlp.up_proj.weight"])
+    assert type(trainer.optimizer.optimizer if hasattr(trainer.optimizer, "optimizer") else trainer.optimizer).__name__ == "SGD"

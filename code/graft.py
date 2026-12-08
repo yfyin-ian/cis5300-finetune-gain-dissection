@@ -36,6 +36,13 @@ budget that left 621 bf16 entries different from the saved checkpoint. A
 grafted entry whose update is smaller than half a bf16 step rounds back to the
 base value; graft-B.breakdown.json counts these.
 
+Eligible parameters (--eligible): "all" (default) ranks every parameter as
+above; "blocks" ranks, counts and budgets only the transformer blocks
+(model.layers.*), leaving the tied embedding / LM head and the final norm at
+their base values, as Panigrahi et al. (2023) do for a model fine-tuned with
+those tensors frozen. A budget is then a fraction of the eligible parameters
+(1,409,408,000 in Qwen3-1.7B).
+
 Sweep usage (the delta and its ranking are computed once per process):
 
     CUDA_VISIBLE_DEVICES=1 uv run --no-sync python code/graft.py \\
@@ -109,6 +116,18 @@ def weight_delta(base_model, ft_model) -> dict[str, torch.Tensor]:
     return deltas
 
 
+BLOCK_PREFIX = "model.layers."  # Qwen3 transformer blocks
+
+
+def eligible_deltas(deltas: dict[str, torch.Tensor], eligible: str = "all") -> dict[str, torch.Tensor]:
+    """The deltas the mask may touch: all of them, or only the transformer blocks'."""
+    if eligible == "all":
+        return deltas
+    if eligible == "blocks":
+        return {name: d for name, d in deltas.items() if name.startswith(BLOCK_PREFIX)}
+    raise ValueError(f"eligible must be 'all' or 'blocks', got {eligible!r}")
+
+
 def _abs_bits(delta: torch.Tensor) -> torch.Tensor:
     """|delta| as int32 bit patterns; their order matches the order of |delta|."""
     if delta.dtype != torch.float32:
@@ -124,6 +143,21 @@ def _bits_to_float(bits: int) -> float:
     return float(torch.tensor([bits], dtype=torch.int32).view(torch.float32)[0])
 
 
+def kth_largest_bits(deltas: dict[str, torch.Tensor], k: int) -> int:
+    """fp32 bit pattern of the exact k-th largest |delta| over all tensors (1 <= k <= total)."""
+    # Largest t with count(|delta| >= t) >= k. count(>= 0) = total >= k, so lo
+    # starts valid; NaN patterns lie above +inf and are never selected unless
+    # nothing else is left.
+    lo, hi = 0, FLOAT32_INF_BITS
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _count_at_least(deltas, mid) >= k:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
 def magnitude_threshold(deltas: dict[str, torch.Tensor], fraction: float) -> Threshold:
     """The exact global k-th largest |delta|, k = round(fraction * total).
 
@@ -136,16 +170,7 @@ def magnitude_threshold(deltas: dict[str, torch.Tensor], fraction: float) -> Thr
     if k == 0:
         return Threshold(fraction, total, 0, float("inf"), FLOAT32_INF_BITS, 0, 0, 0)
 
-    # Largest t with count(|delta| >= t) >= k. count(>= 0) = total >= k, so lo
-    # starts valid; NaN patterns lie above +inf and are never selected unless
-    # nothing else is left.
-    lo, hi = 0, FLOAT32_INF_BITS
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if _count_at_least(deltas, mid) >= k:
-            lo = mid
-        else:
-            hi = mid - 1
+    lo = kth_largest_bits(deltas, k)
     n_at_least = _count_at_least(deltas, lo)
     n_above = _count_at_least(deltas, lo + 1)
     return Threshold(
@@ -232,6 +257,7 @@ def graft_breakdown(
     grafted_model=None,
     watch_rows: dict[int, str] | None = None,
     top_rows: int = 20,
+    masks=None,
 ) -> dict:
     """Where the grafted entries sit: per tensor, per layer index, per module type.
 
@@ -239,6 +265,10 @@ def graft_breakdown(
     in the grafted model equals the base value (the update rounded away in the
     cast to bf16). For the embedding tensor (tied with the LM head in Qwen3),
     lists the rows with the most grafted entries and the counts in watch_rows.
+
+    masks, if given, is an iterable of (name, bool mask) to describe instead of
+    the magnitude masks of threshold (pass threshold=None then), e.g. a learned
+    mask.
     """
     base = dict(base_model.named_parameters()) if base_model is not None else None
     grafted_params = dict(grafted_model.named_parameters()) if grafted_model is not None else None
@@ -246,7 +276,7 @@ def graft_breakdown(
     by_layer = defaultdict(lambda: {"grafted": 0, "size": 0})
     by_type = defaultdict(lambda: {"grafted": 0, "size": 0})
     embedding = None
-    for name, mask in graft_masks(deltas, threshold):
+    for name, mask in (graft_masks(deltas, threshold) if masks is None else masks):
         count, size = int(mask.sum()), mask.numel()
         entry = {"grafted": count, "size": size}
         if base is not None and grafted_params is not None:
@@ -302,7 +332,9 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base", default="Qwen/Qwen3-1.7B", help="base model id or path")
     parser.add_argument("--ft", required=True, help="fine-tuned weights (path)")
-    parser.add_argument("--budgets", nargs="+", required=True, help="fractions of all parameters to graft")
+    parser.add_argument("--budgets", nargs="+", required=True, help="fractions of the eligible parameters to graft")
+    parser.add_argument("--eligible", choices=["all", "blocks"], default="all",
+                        help="parameters the mask may touch: all, or the transformer blocks only")
     parser.add_argument("--splits", nargs="+", required=True, help="evaluation split JSONL files")
     parser.add_argument("--formats", nargs="+", default=["mc", "cloze"], choices=["mc", "cloze"])
     parser.add_argument("--out-dir", required=True)
@@ -325,7 +357,8 @@ def main(argv: list[str] | None = None) -> None:
     note = tied_note(base_model)
 
     t0 = time.time()
-    deltas = weight_delta(base_model, ft_model)
+    all_deltas = weight_delta(base_model, ft_model)
+    deltas = eligible_deltas(all_deltas, args.eligible)
     delta_seconds = time.time() - t0
     # Rows of the tied embedding / LM head worth watching: the answer letters
     # and <|im_end|>, the two completion tokens fine-tuning trained on.
@@ -334,7 +367,10 @@ def main(argv: list[str] | None = None) -> None:
     if isinstance(im_end, int):
         watch_rows[im_end] = "<|im_end|>"
     total = sum(d.numel() for d in deltas.values())
-    print(f"loaded base and ft in {load_seconds:.0f}s; delta over {total:,} parameters "
+    left_out = {name: d for name, d in all_deltas.items() if name not in deltas}
+    for name, d in left_out.items():
+        print(f"not eligible: {name} ({d.numel():,} entries, max |delta| {float(d.abs().max()):.3e})", flush=True)
+    print(f"loaded base and ft in {load_seconds:.0f}s; delta over {total:,} eligible parameters "
           f"in {len(deltas)} tensors in {delta_seconds:.1f}s", flush=True)
     if note:
         print(note, flush=True)
@@ -378,7 +414,8 @@ def main(argv: list[str] | None = None) -> None:
                     "total_seconds": round(threshold_seconds + graft_seconds + seconds, 1),
                 }
                 graft_info = {"graft": {"base": args.base, "ft": args.ft, "budget": budget, "k": threshold.k,
-                                        "threshold": threshold.value}}
+                                        "threshold": threshold.value, "eligible": args.eligible,
+                                        "eligible_total": total}}
                 evaluate_model.write_predictions(
                     out_dir / f"{split}.{fmt}.graft-{budget}.jsonl", items, rows, info, {**extra, **graft_info}
                 )
@@ -387,6 +424,8 @@ def main(argv: list[str] | None = None) -> None:
             "base": args.base,
             "ft": args.ft,
             "budget": budget,
+            "eligible": args.eligible,
+            "not_eligible": {name: d.numel() for name, d in left_out.items()},
             "tied_embedding": note,
             "threshold": asdict(threshold),
             "seconds": {

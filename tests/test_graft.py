@@ -144,3 +144,38 @@ def test_bf16_graft_counts_updates_that_round_back_and_embedding_rows(pair):
     assert report["rounded_back"] == 0
     assert report["embedding_rows"]["rows_touched"] == 1
     assert report["embedding_rows"]["top_rows"] == [{"row": 3, "grafted": hidden}]
+
+
+def test_blocks_only_ranks_counts_and_grafts_the_blocks(pair):
+    base, ft = pair
+    deltas = graft.weight_delta(base, ft)
+    blocks = graft.eligible_deltas(deltas, "blocks")
+    assert set(deltas) - set(blocks) == {"model.embed_tokens.weight", "model.norm.weight"}
+    assert graft.eligible_deltas(deltas, "all") is deltas
+    threshold = graft.magnitude_threshold(blocks, 0.1)
+    assert threshold.total == sum(d.numel() for d in blocks.values())
+    model = graft.apply_graft(base, blocks, threshold, ft_model=ft)
+    got, ref = dict(model.named_parameters()), dict(base.named_parameters())
+    for name in ("model.embed_tokens.weight", "model.norm.weight"):
+        assert torch.equal(got[name], ref[name])
+    changed = sum(int((got[n] != ref[n]).sum()) for n in blocks)
+    assert changed == threshold.k
+    # A fine-tune that froze the embedding and final norm is reproduced exactly at budget 1.0.
+    frozen_ft = copy.deepcopy(ft)
+    with torch.no_grad():
+        frozen_ft.model.embed_tokens.weight.copy_(base.model.embed_tokens.weight)
+        frozen_ft.model.norm.weight.copy_(base.model.norm.weight)
+    blocks = graft.eligible_deltas(graft.weight_delta(base, frozen_ft), "blocks")
+    full = graft.apply_graft(base, blocks, graft.magnitude_threshold(blocks, 1.0), ft_model=frozen_ft)
+    for name, p in frozen_ft.named_parameters():
+        assert torch.equal(dict(full.named_parameters())[name], p)
+
+
+def test_breakdown_of_given_masks_matches_magnitude_masks(pair):
+    base, ft = pair
+    deltas = graft.weight_delta(base, ft)
+    threshold = graft.magnitude_threshold(deltas, 0.05)
+    masks = list(graft.graft_masks(deltas, threshold))
+    a = graft.graft_breakdown(deltas, threshold)
+    b = graft.graft_breakdown(None, None, masks=masks)
+    assert a == b

@@ -18,7 +18,21 @@ Left padding does not change the result: position ids are counted from the
 first real token, and padded positions are masked out of attention.
 
 Training keeps fp32 master weights and runs the forward/backward in bf16
-autocast. The final model is saved twice: bf16 safetensors plus the tokenizer
+autocast. The Hugging Face Trainer clips the gradient norm at 1.0 (its
+max_grad_norm default) in every run.
+
+Two optimizers (--optimizer):
+  adamw (default): AdamW (adamw_torch), cosine schedule with --warmup-ratio
+      warmup; the 2026-11-18 run used this with weight decay 0.
+  sgd: plain torch.optim.SGD, no momentum, constant learning rate, no warmup,
+      as in Panigrahi et al. (2023).
+With --weight-decay > 0, the Trainer leaves biases and every norm weight
+(input_layernorm, post_attention_layernorm, q_norm, k_norm, the final norm)
+out of the decay group; decay_groups() lists both groups.
+
+--trainable blocks freezes everything outside the transformer blocks
+(model.layers.*): in Qwen3 that is the tied input embedding / LM head matrix
+and the final norm (model.norm), the tensors Panigrahi et al. freeze. The final model is saved twice: bf16 safetensors plus the tokenizer
 in --out (the checkpoint to load and evaluate), and the fp32 master weights in
 --out/fp32 (exact weight updates for grafting; small updates partly round away
 in bf16).
@@ -146,6 +160,31 @@ def collate_left_padded(examples: list[dict], pad_id: int) -> dict:
 # Training
 # ---------------------------------------------------------------------------
 
+BLOCK_PREFIX = "model.layers."  # Qwen3 transformer blocks
+
+
+def freeze_outside_blocks(model) -> list[str]:
+    """Set requires_grad=False on every parameter outside the transformer blocks.
+
+    Returns the frozen names (named_parameters() lists the tied embedding / LM
+    head once, as model.embed_tokens.weight).
+    """
+    frozen = []
+    for name, p in model.named_parameters():
+        if not name.startswith(BLOCK_PREFIX):
+            p.requires_grad_(False)
+            frozen.append(name)
+    return frozen
+
+
+def decay_groups(model) -> dict[str, list[str]]:
+    """Trainable parameter names with and without weight decay, as the HF Trainer groups them."""
+    from transformers import Trainer
+
+    decay = set(Trainer.get_decay_parameter_names(None, model))
+    trainable = [n for n, p in model.named_parameters() if p.requires_grad]
+    return {"decay": [n for n in trainable if n in decay], "no_decay": [n for n in trainable if n not in decay]}
+
 
 LETTER_IDS = [32, 33, 34, 35]  # token ids of "A".."D" in the Qwen3 tokenizer
 
@@ -242,6 +281,47 @@ def make_trainer_class():
     return CompletionTrainer
 
 
+def training_arguments(args, log_dir: Path, steps_per_epoch: int, **overrides):
+    """The TrainingArguments for a run; overrides replace single fields (tests run on CPU)."""
+    from transformers import TrainingArguments
+
+    if args.optimizer == "adamw":
+        schedule = {
+            "optim": "adamw_torch",
+            "lr_scheduler_type": "cosine",
+            "warmup_steps": math.ceil(args.warmup_ratio * (args.max_steps if args.max_steps > 0 else steps_per_epoch * args.epochs)),
+        }
+    else:
+        schedule = {"optim": "sgd", "lr_scheduler_type": "constant", "warmup_steps": 0}
+    fields = dict(
+        output_dir=str(log_dir / "trainer"),
+        num_train_epochs=args.epochs,
+        max_steps=args.max_steps,
+        per_device_train_batch_size=args.micro_batch,
+        per_device_eval_batch_size=args.micro_batch * 2,
+        gradient_accumulation_steps=args.batch_size // args.micro_batch,
+        learning_rate=args.lr,
+        weight_decay=args.weight_decay,
+        bf16=True,
+        gradient_checkpointing=args.gradient_checkpointing,
+        eval_strategy="steps",
+        eval_steps=args.eval_steps,
+        prediction_loss_only=True,
+        logging_steps=args.logging_steps,
+        logging_first_step=True,
+        save_strategy="no",  # only the final model is saved, below
+        report_to="none",
+        disable_tqdm=True,
+        seed=args.seed,
+        data_seed=args.seed,
+        dataloader_num_workers=2,
+        remove_unused_columns=False,
+    )
+    fields.update(schedule)
+    fields.update(overrides)
+    return TrainingArguments(**fields)
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--train", required=True, help="training JSONL")
@@ -249,6 +329,10 @@ def parse_args(argv=None):
     p.add_argument("--out", required=True, help="directory for the final model (bf16) and tokenizer")
     p.add_argument("--log-dir", default=None, help="directory for trainer_state.json and run config (default: --out)")
     p.add_argument("--model", default=MODEL)
+    p.add_argument("--optimizer", choices=["adamw", "sgd"], default="adamw",
+                   help="adamw: AdamW with cosine schedule and warmup; sgd: plain SGD, constant lr, no warmup")
+    p.add_argument("--trainable", choices=["all", "blocks"], default="all",
+                   help="blocks: freeze the tied embedding / LM head and the final norm")
     p.add_argument("--epochs", type=float, default=1.0)
     p.add_argument("--lr", type=float, default=1e-5)
     p.add_argument("--warmup-ratio", type=float, default=0.03)
@@ -272,7 +356,7 @@ def main(argv=None):
     assert args.batch_size % args.micro_batch == 0, "--batch-size must be a multiple of --micro-batch"
 
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer, TrainingArguments, set_seed
+    from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
 
     set_seed(args.seed)
     out = Path(args.out)
@@ -293,34 +377,9 @@ def main(argv=None):
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.float32, attn_implementation="sdpa")
     model.config.use_cache = False
 
+    frozen = freeze_outside_blocks(model) if args.trainable == "blocks" else []
     steps_per_epoch = math.ceil(len(train_examples) / args.batch_size)
-    training_args = TrainingArguments(
-        output_dir=str(log_dir / "trainer"),
-        num_train_epochs=args.epochs,
-        max_steps=args.max_steps,
-        per_device_train_batch_size=args.micro_batch,
-        per_device_eval_batch_size=args.micro_batch * 2,
-        gradient_accumulation_steps=args.batch_size // args.micro_batch,
-        learning_rate=args.lr,
-        lr_scheduler_type="cosine",
-        warmup_steps=math.ceil(args.warmup_ratio * (args.max_steps if args.max_steps > 0 else steps_per_epoch * args.epochs)),
-        weight_decay=args.weight_decay,
-        optim="adamw_torch",
-        bf16=True,
-        gradient_checkpointing=args.gradient_checkpointing,
-        eval_strategy="steps",
-        eval_steps=args.eval_steps,
-        prediction_loss_only=True,
-        logging_steps=args.logging_steps,
-        logging_first_step=True,
-        save_strategy="no",  # only the final model is saved, below
-        report_to="none",
-        disable_tqdm=True,
-        seed=args.seed,
-        data_seed=args.seed,
-        dataloader_num_workers=2,
-        remove_unused_columns=False,
-    )
+    training_args = training_arguments(args, log_dir, steps_per_epoch)
 
     pad_id = tokenizer.pad_token_id
     strip = lambda e: {"input_ids": e["input_ids"], "labels": e["labels"]}  # noqa: E731
@@ -332,10 +391,15 @@ def main(argv=None):
         data_collator=lambda batch: collate_left_padded(batch, pad_id),
     )
 
+    groups = decay_groups(model)
     (log_dir / "run_config.json").write_text(json.dumps(
         {"args": vars(args), "train_lengths": train_stats, "eval_lengths": eval_stats,
          "optimizer_steps": trainer.args.max_steps if args.max_steps > 0 else steps_per_epoch,
-         "warmup_steps": training_args.warmup_steps}, indent=2))
+         "warmup_steps": training_args.warmup_steps, "optim": training_args.optim,
+         "lr_scheduler_type": training_args.lr_scheduler_type, "max_grad_norm": training_args.max_grad_norm,
+         "frozen": frozen, "decay_groups": {k: len(v) for k, v in groups.items()},
+         "no_decay_examples": groups["no_decay"][:8],
+         "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad)}, indent=2))
 
     # Eval the untouched model first (logged at step 0). The Trainer also runs
     # an eval at the last step, so the final eval loss is in the log history
