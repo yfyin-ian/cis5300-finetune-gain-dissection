@@ -4,7 +4,7 @@ Where the project stands. What each piece of code does lives in `docs/requiremen
 
 ## Now
 
-Milestone 2's work is done and its course files are written in `deliverables/milestone-2/`: `report.tex`, `scoring.md`, `simple-baseline.md` and `strong-baseline.md`. It has not been submitted; the deadline was Nov 18, 2026, and the user is using late days.
+Milestone 2 is submitted; its files in `deliverables/milestone-2/` are frozen.
 
 - Fine-tuning Qwen3-1.7B (thinking off) on MedMCQA raises multiple-choice test accuracy from 46.1 to 66.0 on MedMCQA, from 42.7 to 51.3 on MedQA and from 52.5 to 59.2 on non-medical MMLU. Medical cloze accuracy does not move.
 - Magnitude grafting recovers 91% of the MedMCQA gain at 10% of the parameters and 31% at 1%; see `research/minimal-weight-subset/`.
@@ -12,8 +12,7 @@ Milestone 2's work is done and its course files are written in `deliverables/mil
 
 ## Next
 
-1. Submit Milestone 2: compile `report.tex` and upload `deliverables/milestone-2/`, which now holds the code copies.
-2. Milestone 3 (Dec 7, 2026): one extension, a learned or importance-ranked mask against the magnitude baseline, and draft slides.
+1. Milestone 3 (Dec 7, 2026): one extension, a learned or importance-ranked mask against the magnitude baseline, and draft slides. Its report corrects the Milestone 2 comparison with Panigrahi et al. (2023): their 0.01% comes from a learned mask on an SGD fine-tune with a frozen embedding and LM head, and it is a share of fine-tuned accuracy, so it does not compare with our 10%; see `research/minimal-weight-subset/experiments/2026-11-18-magnitude-grafting/`.
 
 ## Waiting on the user
 
