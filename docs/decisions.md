@@ -20,3 +20,11 @@ Decisions the user made. When one is overturned, rewrite it and note the date.
 - MedQA (4-option, USMLE) and non-medical MMLU are evaluation-only. MedQA dev is 1,000 items sampled from its official train split; MedQA test is its official test split. MMLU dev and test are its official validation and test splits.
 - "Non-medical MMLU" excludes ten subjects: anatomy, clinical knowledge, college biology, college medicine, high school biology, human aging, medical genetics, nutrition, professional medicine, virology.
 - Evaluation items whose question stem also appears in `medmcqa_train` are removed.
+
+## Milestone 3 and extensions
+
+Decided Dec 8, 2026:
+
+- The Panigrahi et al. (2023) correction is done whether or not it counts as the Milestone 3 extension: we reproduce their setting (SGD fine-tuning with the embedding, LM head and final norm frozen, then a learned mask) on Qwen3-1.7B and MedMCQA.
+- Several extensions may be tried, and we choose what to report. Milestone 3 may report only part of the progress; the rest goes into the final report.
+- Each extension is instructed in its own session.

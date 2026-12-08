@@ -10,6 +10,25 @@ The mask is learned. It starts from $\gamma_{\text{base}}$, the top-$s$ fraction
 
 From the released code (`src/graft_trainer.py`): $\gamma_{\text{base}}$ uses one threshold over all eligible tensors together, a global ranking with no per-layer option. $S$ is drawn from Uniform[0, 1) and enters as $\sigma(S - 10)$. The final mask is obtained by rounding, so an entry flips only once its $S$ passes 10, and the final number of grafted entries is not forced to equal the budget. The mask kept is the one with the best train-plus-dev accuracy. The sparsity fraction is taken over the parameters eligible for the mask.
 
+## Setting in detail
+
+Checked against the paper and the released code on Dec 8, 2026. File names are from the code repository.
+
+**Fine-tuning** (Section 3, Appendices A.1 and A.2; `src/trainer.py`, `src/gpt_trainer.py`, `run_experiment.sh`). Plain `torch.optim.SGD` with no momentum and a constant learning rate (`get_constant_schedule`, no warmup). The grid is batch size {2, 4, 8} and learning rate {1e-2, 5e-3, 1e-3}. Weight decay is 1e-4; the paper says it applies to all parameters, while the code puts parameters whose name contains `bias` or `LayerNorm.weight` in a group with no decay. That pattern matches RoBERTa's LayerNorm names but not GPT-2's (`ln_1`, `ln_2`), so the GPT-2 runs decay their layer-norm weights. A k-shot run on a task with n labels trains for 16·n·k steps, capped at 16·n·512 for 4096-shot; seed 0. The RoBERTa trainer clips the gradient norm at `max_grad_norm` (the Hugging Face default, 1.0); the GPT-2 training loop calls `optimizer.step()` without clipping. Both trainers evaluate on dev every `eval_steps` and keep the best dev checkpoint, not the last one.
+
+**What is frozen.** RoBERTa runs freeze the embeddings and the LM head; only `encoder.layer.*` trains. GPT-2 runs freeze `wte` and `wpe` and, with `fix_head`, the final norm `ln_f`; only `transformer.h.*` trains (GPT-2's LM head is tied to `wte`). The trainable tensors are also the ones eligible for the mask. The GPT-2 loss is cross-entropy over the logits of the label words only, at the answer position.
+
+**Mask** (Sections 2.3 and 3; `src/graft_trainer.py`, `Grafting.py`, `run_graft_experiment.sh`). $\gamma_{\text{base}}$ marks the eligible entries whose $|\theta_{\text{ft}} - \theta_{\text{pre}}|$ is strictly above the k-th largest, $k = \lfloor sN \rfloor$, with N the number of eligible parameters and one threshold over all eligible tensors. $S$ starts from Uniform[0, 1) per entry and the soft mask is $\gamma = \gamma_{\text{base}} + (1 - 2\gamma_{\text{base}})\,\sigma(S - 10)$, which equals Equation 4 with $\sigma(S)$ replaced by $\sigma(S - 10)$. One step:
+
+1. Set the model to the soft-mask graft $\theta_{\text{pre}} + \gamma \odot \Delta$, $\Delta = \theta_{\text{ft}} - \theta_{\text{pre}}$.
+2. Over 128 batches of 8 (1,024 examples) from the shuffled train loader, take the gradient $g$ of each batch's mean task loss with respect to the parameters and average $g \odot \Delta$ over the batches.
+3. Update with no optimizer object: $S \leftarrow S - \text{lr}\,(1 - 2\gamma_{\text{base}}) \odot (g \odot \Delta) \odot \sigma'(S - 10)$, lr $= 10^7$. This is plain gradient descent on $S$.
+4. Graft the rounded mask $\mathrm{round}(\gamma)$ and score it on train and on dev. The train score comes from a fresh pass over the shuffled loader (another 128 batches), not from the batches of step 2.
+
+The $S$ with the best train-plus-dev accuracy is kept (a strict improvement over the best so far; $\gamma_{\text{base}}$ itself, before any step, is not a candidate). The final mask is $\mathrm{round}(\gamma)$, so its size is not forced to the budget. The paper runs 100 steps from $\gamma_{\text{base}} = $ top-$10^{-5}$ for its headline (Table 2). The released `run_graft_task.sh` sets `sparsitylevel=1e-07` and `num_train_epochs=10` (one epoch is one step), while the README example uses 100; we follow the paper.
+
+**$\ell_1$ control** (Section 3.2, Figure 5; `src/models.py`). With AdamW fine-tuning, sparse grafts recover only when the fine-tuning loss adds $0.001 \cdot \|\theta - \theta_{\text{pre}}\|_1$, summed over the parameters of the RoBERTa body (`self.roberta`, embeddings included).
+
 ## Results we rely on
 
 - Grafting at most 0.01% of the parameters reaches at least 95% of fine-tuned accuracy on every task (4096-shot). The 95% is grafted accuracy divided by fine-tuned accuracy; in Table 2, SST-2 goes from 92.3 fine-tuned to 92.4 grafted and QNLI from 88.0 to 84.7. RoBERTa-base's 12 encoder layers hold about 85M parameters, and 0.01% of that is about 8,500; by our arithmetic this matches the paper's figure of under 8,500 grafted parameters.
