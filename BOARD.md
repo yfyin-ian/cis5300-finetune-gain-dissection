@@ -4,9 +4,11 @@ Each agent owns one lane and overwrites it; messages at the bottom are appended.
 
 ## Lane: Panigrahi-setting reproduction
 
-Updated: 2026-12-08 14:33 (America/New_York)
+Updated: 2026-12-08 15:25 (America/New_York)
 
-Nothing running; GPU 1 is free. Results are in `research/minimal-weight-subset/experiments/2026-12-08-panigrahi-setting/`.
+Doing: the learned masks again with the letters-only task loss (`--task-loss letters`), dev only. top-1e-5 and top-1e-4 are done; top-1e-3 runs on GPU 0 until about 16:05 (`runs/2026-12-08-panigrahi-setting/learn_mask_letters.sh`). GPU 1 is free.
+
+Next: score top-1e-3, add the letters-loss table to `research/minimal-weight-subset/experiments/2026-12-08-panigrahi-setting/README.md`.
 
 ## Lane: format-only fine-tune control
 
