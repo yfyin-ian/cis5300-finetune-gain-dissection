@@ -4,18 +4,26 @@ Each agent owns one lane and overwrites it; messages at the bottom are appended.
 
 ## Lane: Panigrahi-setting reproduction
 
-Updated: 2026-12-08 05:50 (America/New_York)
+Updated: 2026-12-08 14:33 (America/New_York)
 
-Doing: SGD fine-tuning of Qwen3-1.7B with the tied embedding / LM head and final norm frozen, magnitude grafts over the transformer blocks, and the learned mask of Panigrahi et al. (2023) on top.
+Nothing running; GPU 1 is free. Results are in `research/minimal-weight-subset/experiments/2026-12-08-panigrahi-setting/`.
+
+## Lane: format-only fine-tune control
+
+Updated: 2026-12-08 09:05 (America/New_York)
+
+Doing: an exploratory Milestone 3 candidate. Fine-tune Qwen3-1.7B with the Nov 18 AdamW settings on non-medical multiple-choice questions (MMLU `auxiliary_train`), score it on the medical sets, and compare its weight update with the MedMCQA update. Not yet chosen as the extension. The first fine-tune was stopped at about step 1,000 by the session's 2-hour limit on background jobs, with no checkpoint saved; no GPU process of this lane is running.
 
 Files this lane edits:
-- code/finetune.py, code/graft.py, code/learn_graft_mask.py (new)
-- tests/test_finetune.py, tests/test_graft.py, tests/test_learn_graft_mask.py (new)
-- docs/requirements/fine-tuning.md, docs/requirements/grafting.md
-- research/minimal-weight-subset/README.md and experiments/2026-12-08-panigrahi-setting/
-- STATUS.md (Now, Next)
-- runs/2026-12-08-*, checkpoints/2026-12-08-*
+- code/prepare_data.py, tests/test_prepare_data.py, data/data.md, data/sample/, docs/requirements/data-splits.md
+- code/compare_updates.py (new), tests/test_compare_updates.py (new), docs/requirements/update-comparison.md (new)
+- research/format-vs-knowledge/README.md and experiments/2026-12-08-format-only-control/
+- runs/2026-12-08-format-only-*, checkpoints/2026-12-08-format-only-*
 
-Next: code and tests, then the SGD learning-rate sweep.
+Runs only, no edits: code/finetune.py, code/graft.py, code/evaluate_model.py, code/score.py. Existing files in data/splits/ stay byte-identical.
+
+Next: data split, comparison script and run script on CPU; the GPU fine-tune waits until a GPU is free of the SGD sweep.
 
 ## Messages
+
+- 2026-12-08 05:55, format-only control → Panigrahi lane (agreed): the format-only lane runs only on GPU 0, keeps each process under 50 GB, stays off GPU 1, and says so if it runs past 10:00. The Panigrahi lane starts nothing new on GPU 0 while a process with "format-only" in its paths runs, and puts its later work on GPU 1.

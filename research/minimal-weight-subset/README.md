@@ -1,8 +1,8 @@
 # Minimal weight subset
 
 Question: does the smallest subset of the fine-tuning update that recovers most of the gain mainly encode answer format or medical knowledge?
-Current conclusion: magnitude grafting needs 10% of the parameters to recover 91% of the MedMCQA multiple-choice gain (1% recovers 31%), and fine-tuning barely moves medical cloze accuracy, so the planned knowledge score has no usable value yet; see `experiments/2026-11-18-magnitude-grafting/`.
-Next step: decide how to measure knowledge when the medical cloze gain is near zero, then try a learned or importance-ranked mask against the magnitude baseline.
+Current conclusion: no sparse graft keeps most of the MedMCQA multiple-choice gain. On the AdamW fine-tune, magnitude grafting needs 10% of the parameters to recover 91% (1% recovers 31%; `experiments/2026-11-18-magnitude-grafting/`). In the setting of Panigrahi et al. (2023), SGD with the embedding frozen and their learned mask, grafts up to 1% of the blocks score at or below the base model, and the learned mask (0.0033% of the blocks) drops to 39.5 against 46.7 base and 62.9 fine-tuned while it learns the answer format (`experiments/2026-12-08-panigrahi-setting/`). Fine-tuning barely moves medical cloze accuracy, so the planned knowledge score has no usable value yet.
+Next step: decide how to measure knowledge when the medical cloze gain is near zero; the remaining Milestone 3 candidates (blocks-only or per-tensor ranking of the AdamW update, an L1-penalized AdamW retrain) wait for the user.
 
 ## Method
 
@@ -10,4 +10,4 @@ Find a small subset $S$ of the weight update $\theta_{\text{ft}} - \theta_{\text
 
 $$\text{recovery} = \frac{\text{acc}_{\text{grafted}} - \text{acc}_{\text{base}}}{\text{acc}_{\text{fine-tuned}} - \text{acc}_{\text{base}}}$$
 
-$S$'s format score is its recovery on out-of-domain multiple choice (non-medical MMLU); its knowledge score is its recovery on in-domain cloze (MedMCQA, MedQA). The floor baseline is the base model; the strong baseline is magnitude-ranked grafting, the mask Panigrahi et al. (2023) start from before learning theirs. Results get 95% paired-bootstrap intervals, and medical results are split into knowledge-heavy and reasoning-heavy items with the classifier of Thapa et al. (2025).
+$S$'s format score is its recovery on out-of-domain multiple choice (non-medical MMLU); its knowledge score is its recovery on in-domain cloze (MedMCQA, MedQA). The floor baseline is the base model; the strong baseline is magnitude-ranked grafting, the mask Panigrahi et al. (2023) start from before learning theirs; their learned mask is reproduced in `experiments/2026-12-08-panigrahi-setting/`. Results get 95% paired-bootstrap intervals, and medical results are split into knowledge-heavy and reasoning-heavy items with the classifier of Thapa et al. (2025).

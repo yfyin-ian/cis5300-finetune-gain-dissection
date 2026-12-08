@@ -8,7 +8,9 @@ By default it trains every parameter with AdamW on a cosine schedule with warmup
 
 The current checkpoint, `checkpoints/2026-11-18-qwen3-1.7b-medmcqa/`, came from one epoch (2,103 steps): AdamW, lr 1e-5, cosine schedule, 64 warmup steps, weight decay 0, batch 64, seed 5300. It took 36 minutes on one A100. The directory holds the bf16 model for evaluation and the fp32 weights in `fp32/`.
 
-An SGD run with batch 8 trains at about 6.2 steps per second on one A100 (17 GB of GPU memory). At batch 8 the gradient norm is 30-60 after the first steps, so the clip at 1.0 is active on every step.
+The SGD checkpoint in the setting of Panigrahi et al. (2023), `checkpoints/2026-12-08-qwen3-1.7b-medmcqa-sgd-frozen-embedding/`, came from 32,768 steps of batch 8 (about 1.95 epochs) with `--optimizer sgd --trainable blocks`, lr 2e-2 (chosen on dev from 1e-3 to 5e-2), weight decay 1e-4, seed 5300; it reaches 62.9 on `medmcqa_dev` multiple choice. The other learning rates are kept in bf16 in `checkpoints/2026-12-08-sgd-lr-sweep/`.
+
+An SGD run with batch 8 trains at about 6.2 steps per second alone on one A100 (17-22 GB of GPU memory), so 32,768 steps take about 1.5 hours alone and 3 hours with two runs on one GPU. At batch 8 the gradient norm is 20-60 after the first steps, so the clip at 1.0 is active on every step.
 
 ## 规则
 
