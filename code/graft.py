@@ -1,4 +1,4 @@
-"""Magnitude-based grafting (Panigrahi et al., 2023) and a budget sweep.
+"""Magnitude-ranked grafting and a budget sweep.
 
 A graft adds part of the fine-tuning update back onto the base model:
 
@@ -7,6 +7,9 @@ A graft adds part of the fine-tuning update back onto the base model:
 where the binary mask m keeps the k parameters with the largest
 |theta_ft - theta_base| over the whole model, k = round(fraction * total).
 Nothing is retrained.
+
+This mask is the one Panigrahi et al. (2023) start from before learning
+theirs; here it is used as is, ranked over the whole model as in their code.
 
 Parameters are taken from model.named_parameters(), which lists a shared
 tensor once. Qwen3-1.7B ties its input embedding and LM head, so that
