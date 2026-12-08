@@ -33,10 +33,12 @@ gold letter and <|im_end|> after the multiple-choice prompt, fp32 weights with
 bf16 autocast. S and the update are fp32.
 
 GPU memory on Qwen3-1.7B (1,409,408,000 eligible entries): the fp32 working
-model (6.9 GB), and for the eligible entries the base and fine-tuned values,
-S and the parameter gradient (5.6 GB each), gamma_base and the rounded mask as
-bool (1.4 GB each), plus a bf16 copy of the base model for scoring: about
-45 GB with activations.
+model (6.9 GB), the bf16 base model, which also serves as theta_pre, and a bf16
+copy for scoring (3.4 GB each), and for the eligible entries the fine-tuned
+values, S and the parameter gradient in fp32 (5.6 GB each) and gamma_base as
+bool (1.4 GB): about 32 GB before activations. Activations cost about 3.8 MB
+per token under bf16 autocast, plus 2.8 GB of cached bf16 weights, so the
+gradient runs in micro-batches of 8 sequences (--micro-batch).
 
 Output in --out-dir, for --tag T:
   learn-T.steps.jsonl       one line per step (loss, mask size, entries added
@@ -105,7 +107,11 @@ class MaskLearner:
     """Holds theta_pre, theta_ft, gamma_base and S for the eligible tensors of a model."""
 
     def __init__(self, model, ft_params: dict[str, torch.Tensor], fraction: float,
-                 bias: float = SIGMOID_BIAS, generator: torch.Generator | None = None):
+                 bias: float = SIGMOID_BIAS, generator: torch.Generator | None = None,
+                 pre_params: dict[str, torch.Tensor] | None = None):
+        """pre_params: theta_pre per eligible tensor, in any dtype that holds it exactly
+        (e.g. the bf16 base model's own tensors, to save a fp32 copy); default: a
+        copy of the model's current parameters."""
         self.model = model
         self.params = {name: p for name, p in model.named_parameters() if name in ft_params}
         if self.params.keys() != ft_params.keys():
@@ -115,9 +121,15 @@ class MaskLearner:
         self.names = list(self.params)
         self.bias = bias
         with torch.no_grad():
-            self.pre = {n: self.params[n].detach().float().clone() for n in self.names}
-            self.ft = {n: ft_params[n].detach().to(self.pre[n].device, torch.float32) for n in self.names}
-            deltas = {n: self.ft[n] - self.pre[n] for n in self.names}
+            if pre_params is None:
+                self.pre = {n: self.params[n].detach().clone() for n in self.names}
+            else:
+                self.pre = {n: pre_params[n].detach() for n in self.names}
+                for n in self.names:
+                    if not torch.equal(self.pre[n].float(), self.params[n].detach().float()):
+                        raise ValueError(f"{n}: pre_params differ from the model's starting weights")
+            self.ft = {n: ft_params[n].detach().to(self.params[n].device, torch.float32) for n in self.names}
+            deltas = {n: self.delta(n) for n in self.names}
             self.gamma_base, self.base_info = base_mask(deltas, fraction)
             del deltas
             self.scores = {
@@ -127,15 +139,18 @@ class MaskLearner:
                 for n in self.names
             }
 
+    def pre_f(self, name: str) -> torch.Tensor:
+        return self.pre[name].float()
+
     def delta(self, name: str) -> torch.Tensor:
-        return self.ft[name] - self.pre[name]
+        return self.ft[name] - self.pre_f(name)
 
     @torch.no_grad()
     def load_soft_graft(self) -> None:
         """Set the model's eligible parameters to theta_pre + gamma * delta."""
         for n in self.names:
             gamma = soft_mask(self.gamma_base[n], self.scores[n], self.bias)
-            self.params[n].copy_(self.pre[n] + gamma * self.delta(n))
+            self.params[n].copy_(self.pre_f(n) + gamma * self.delta(n))
 
     def task_gradient(self, examples: list[dict], pad_id: int, micro_batch: int, device,
                       autocast: bool = True) -> dict:
@@ -167,7 +182,7 @@ class MaskLearner:
     @torch.no_grad()
     def restore_base(self) -> None:
         for n in self.names:
-            self.params[n].copy_(self.pre[n])
+            self.params[n].copy_(self.pre_f(n))
 
     def step(self, examples: list[dict], pad_id: int, micro_batch: int, lr: float, device,
              autocast: bool = True) -> dict:
@@ -204,7 +219,7 @@ class MaskLearner:
         params = dict(target_model.named_parameters())
         for n in self.names:
             p = params[n]
-            p.copy_(torch.where(masks[n], self.ft[n], self.pre[n]).to(p.dtype))
+            p.copy_(torch.where(masks[n], self.ft[n], self.pre[n].float()).to(p.dtype))
 
 
 def save_mask(path: Path, masks: dict[str, torch.Tensor], info: dict) -> None:
@@ -241,7 +256,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--lr", type=float, default=1e7)
     parser.add_argument("--examples-per-step", type=int, default=1024)
-    parser.add_argument("--micro-batch", type=int, default=32, help="sequences per forward pass of the gradient")
+    parser.add_argument("--micro-batch", type=int, default=8, help="sequences per forward pass of the gradient")
     parser.add_argument("--sigmoid-bias", type=float, default=SIGMOID_BIAS)
     parser.add_argument("--train", default="data/splits/medmcqa_train.jsonl")
     parser.add_argument("--dev", default="data/splits/medmcqa_dev.jsonl")
@@ -282,7 +297,9 @@ def main(argv: list[str] | None = None) -> None:
         eligible = graft.eligible_deltas(all_names, args.eligible)
         ft_params = {n: p.detach() for n, p in ft_model.named_parameters() if n in eligible}
         generator = torch.Generator(device=device).manual_seed(args.seed)
-        learner = MaskLearner(work, ft_params, args.base_fraction, args.sigmoid_bias, generator)
+        base_params = dict(base_model.named_parameters())
+        learner = MaskLearner(work, ft_params, args.base_fraction, args.sigmoid_bias, generator,
+                              pre_params={n: base_params[n] for n in ft_params})
         del ft_model, ft_params
         print(f"loaded in {time.time() - start:.0f}s; gamma_base {json.dumps(learner.base_info)}", flush=True)
 
@@ -309,6 +326,7 @@ def main(argv: list[str] | None = None) -> None:
         log.write(json.dumps(row) + "\n")
         log.flush()
         print(json.dumps(row), flush=True)
+        del masks
 
         best, best_step, best_score = None, None, 0.0
         for step in range(1, args.steps + 1):
@@ -321,7 +339,8 @@ def main(argv: list[str] | None = None) -> None:
                 best_score, best_step = tr + dev, step
                 best = {k: v.cpu() for k, v in masks.items()}
             row = {"step": step, **stats, **learner.mask_stats(masks), "train_acc": tr, "dev_acc": dev,
-                   "best_step": best_step, "seconds": round(time.time() - t0, 1)}
+                   "best_step": best_step, "seconds": round(time.time() - t0, 1),
+                   "peak_mem_gb": round(torch.cuda.max_memory_allocated() / 2**30, 1) if device.startswith("cuda") else None}
             log.write(json.dumps(row) + "\n")
             log.flush()
             print(json.dumps(row), flush=True)
