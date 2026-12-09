@@ -84,3 +84,32 @@ def test_mc_generation_message_shows_the_same_question_and_options_with_its_own_
     assert generation[0] == prompts.MC_GENERATION_INSTRUCTION
     assert "Answer: X" in generation[0]
     assert generation[1:] == scoring[1:]
+
+
+def test_verify_user_message_shows_one_stripped_option_and_no_letters():
+    lines = prompts.verify_user_message(ITEM, ITEM["options"][1]).splitlines()
+    assert lines == [
+        prompts.VERIFY_INSTRUCTION,
+        "",
+        "Question: Supination and Pronation occurs at-",
+        "Proposed answer: Radio-ulnar joints",
+    ]
+    assert prompts.VERIFY_INSTRUCTION == (
+        "Decide whether the proposed answer to the question is correct. Reply with only Yes or No."
+    )
+
+
+def test_verify_prompt_uses_one_user_turn_with_thinking_off():
+    tokenizer = RecordingTokenizer()
+    assert prompts.verify_prompt(tokenizer, ITEM, "Wrist joint") == "PROMPT"
+    assert tokenizer.messages == [{"role": "user", "content": prompts.verify_user_message(ITEM, "Wrist joint")}]
+    assert tokenizer.kwargs == {"tokenize": False, "add_generation_prompt": True, "enable_thinking": False}
+
+
+def test_verify_prompt_with_qwen_template_ends_with_empty_think_block_and_yes_no_are_single_tokens():
+    tokenizer = qwen_tokenizer()
+    prompt = prompts.verify_prompt(tokenizer, ITEM, ITEM["options"][0])
+    assert prompt.endswith("Proposed answer: Wrist joint<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
+    for word, token_id in (("Yes", 9454), ("No", 2753)):
+        assert tokenizer.encode(prompt + word, add_special_tokens=False) == prompt_ids + [token_id]

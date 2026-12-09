@@ -11,6 +11,10 @@ assistant turn opens.
 Cloze format (as in OLMES, Gu et al., 2025): plain text, no chat template and
 no options shown. The prompt is "Question: ...\\nAnswer:" and the model's answer
 is the option whose text has the highest log-probability as a continuation.
+
+Verify format: one chat prompt per option, showing the question and that one
+option as a proposed answer (no option list, no letters) and asking for Yes or
+No. The model's answer is the option with the highest log p(Yes) - log p(No).
 """
 
 from __future__ import annotations
@@ -71,3 +75,21 @@ def mc_generation_message(item: dict) -> str:
     lines = [MC_GENERATION_INSTRUCTION, "", f"Question: {item['question']}"]
     lines += [f"{letter}. {option}" for letter, option in zip(LETTERS, item["options"])]
     return "\n".join(lines)
+
+
+VERIFY_INSTRUCTION = "Decide whether the proposed answer to the question is correct. Reply with only Yes or No."
+
+
+def verify_user_message(item: dict, option: str) -> str:
+    """User turn for the verify format: the question and one proposed answer."""
+    return "\n".join([VERIFY_INSTRUCTION, "", f"Question: {item['question']}", f"Proposed answer: {option.strip()}"])
+
+
+def verify_prompt(tokenizer, item: dict, option: str) -> str:
+    """Full verify prompt text, ending where the Yes/No answer goes."""
+    return tokenizer.apply_chat_template(
+        [{"role": "user", "content": verify_user_message(item, option)}],
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )

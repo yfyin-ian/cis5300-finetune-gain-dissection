@@ -1,9 +1,10 @@
-"""Score a causal language model on an evaluation split in the MC or cloze format.
+"""Score a causal language model on an evaluation split in the MC, cloze or verify format.
 
 Writes one JSON line per item, in the split's order:
 
     {"id": ..., "pred": 0-3, "scores": [4 floats]}               # --format mc
     {"id": ..., "pred": 0-3, "scores": [...], "raw_scores": [...]}  # --format cloze
+    {"id": ..., "pred": 0-3, "scores": [4 floats]}               # --format verify
 
 and then prints the accuracy with code/score.py's functions. A small
 "<out>.meta.json" next to the predictions records the model, split, format,
@@ -18,6 +19,14 @@ continuation tokens of prompts.cloze_prompt(item) + continuation, given the
 prompt. "raw_scores" holds these sums; "scores" divides each by the
 continuation's length in characters (including its leading space), and pred is
 the argmax of "scores".
+
+Verify format: four forward passes per item, one on
+prompts.verify_prompt(tok, item, option) for each option. An option's score is
+log p("Yes") - log p("No") at the first answer token (log-softmax over the full
+vocabulary); pred is the argmax over the four options. The meta adds the
+probability mass on Yes + No (mean and median over options) and the share of
+gold and of non-gold options whose score is above 0, i.e. that the model calls
+correct.
 
 Cloze tokenization: we tokenize the prompt alone and the prompt plus the
 continuation as one string. When the prompt's tokens are a prefix of the joint
@@ -53,7 +62,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import prompts  # noqa: E402
 import score  # noqa: E402
 
-DEFAULT_BATCH_SIZE = {"mc": 64, "cloze": 32}
+DEFAULT_BATCH_SIZE = {"mc": 64, "cloze": 32, "verify": 32}
 # Upper bound on padded tokens in one forward pass (sequences x longest length).
 DEFAULT_MAX_TOKENS = 64 * 1024
 # Cloze rows per float32 log-softmax chunk.
@@ -125,6 +134,17 @@ def letter_token_ids(tokenizer) -> list[int]:
             raise ValueError(f"letter {letter!r} is {len(tokens)} tokens, expected 1")
         ids.append(tokens[0])
     return ids
+
+
+def yes_no_token_ids(tokenizer) -> tuple[int, int]:
+    """Token ids of "Yes" and "No"; each must be a single token."""
+    ids = []
+    for word in ("Yes", "No"):
+        tokens = tokenizer.encode(word, add_special_tokens=False)
+        if len(tokens) != 1:
+            raise ValueError(f"{word!r} is {len(tokens)} tokens, expected 1")
+        ids.append(tokens[0])
+    return ids[0], ids[1]
 
 
 @torch.inference_mode()
@@ -215,6 +235,35 @@ def score_cloze(model, tokenizer, items, batch_size, max_tokens=DEFAULT_MAX_TOKE
     return raw_scores, norm_scores, fallbacks
 
 
+@torch.inference_mode()
+def score_verify(model, tokenizer, items, batch_size, max_tokens=DEFAULT_MAX_TOKENS, device="cuda"):
+    """Per item: four log p(Yes) - log p(No) scores and four Yes + No probability masses."""
+    yes_no = torch.tensor(yes_no_token_ids(tokenizer), device=device)
+    seqs = [
+        tokenizer.encode(prompts.verify_prompt(tokenizer, item, option), add_special_tokens=False)
+        for item in items
+        for option in item["options"]
+    ]
+    diffs, masses = [0.0] * len(seqs), [0.0] * len(seqs)
+    # batch_size counts items, and each item has 4 sequences.
+    for batch in make_batches([len(s) for s in seqs], 4 * batch_size, max_tokens):
+        input_ids, attention_mask, position_ids = left_pad([seqs[i] for i in batch], pad_id_of(tokenizer), device)
+        logits = model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            logits_to_keep=1,
+        ).logits[:, -1, :]
+        logprobs = torch.log_softmax(logits.float(), dim=-1)[:, yes_no]
+        diff = (logprobs[:, 0] - logprobs[:, 1]).cpu().tolist()
+        mass = logprobs.exp().sum(-1).cpu().tolist()
+        for i, d, m in zip(batch, diff, mass):
+            diffs[i], masses[i] = d, m
+    scores = [diffs[4 * j: 4 * j + 4] for j in range(len(items))]
+    item_masses = [masses[4 * j: 4 * j + 4] for j in range(len(items))]
+    return scores, item_masses
+
+
 def argmax(values: list[float]) -> int | None:
     """Index of the largest value; None if any value is NaN."""
     if any(math.isnan(v) for v in values):
@@ -234,6 +283,10 @@ def predict(model, tokenizer, items, fmt, batch_size, max_tokens=DEFAULT_MAX_TOK
         masses = sorted(sum(math.exp(v) for v in s) for s in scores)
         extra["letter_mass_mean"] = sum(masses) / len(masses)
         extra["letter_mass_median"] = masses[len(masses) // 2]
+    elif fmt == "verify":
+        scores, item_masses = score_verify(model, tokenizer, items, batch_size, max_tokens, device)
+        rows = [{"id": item["id"], "pred": argmax(s), "scores": s} for item, s in zip(items, scores)]
+        extra.update(verify_stats(items, scores, item_masses))
     else:
         raw_scores, scores, fallbacks = score_cloze(model, tokenizer, items, batch_size, max_tokens, device)
         rows = [
@@ -242,6 +295,25 @@ def predict(model, tokenizer, items, fmt, batch_size, max_tokens=DEFAULT_MAX_TOK
         ]
         extra["tokenization_fallbacks"] = fallbacks
     return rows, extra
+
+
+def verify_stats(items, scores, item_masses) -> dict:
+    """Yes + No mass over all options, and how often gold / non-gold options score above 0."""
+    masses = sorted(m for row in item_masses for m in row)
+    gold_yes, other_yes, n_other = 0, 0, 0
+    for item, row in zip(items, scores):
+        for option, value in enumerate(row):
+            if option == item["answer"]:
+                gold_yes += value > 0
+            else:
+                other_yes += value > 0
+                n_other += 1
+    return {
+        "yes_no_mass_mean": sum(masses) / len(masses),
+        "yes_no_mass_median": masses[len(masses) // 2],
+        "share_yes_gold": gold_yes / len(items),
+        "share_yes_non_gold": other_yes / n_other,
+    }
 
 
 def write_predictions(out, items, rows, info: dict, extra: dict) -> dict:
@@ -277,6 +349,10 @@ def write_predictions(out, items, rows, info: dict, extra: dict) -> dict:
     print(f"predicted letters: {meta['pred_distribution']}")
     if fmt == "mc":
         print(f"probability mass on A-D: mean {extra['letter_mass_mean']:.3f}, median {extra['letter_mass_median']:.3f}")
+    elif fmt == "verify":
+        print(f"probability mass on Yes+No: mean {extra['yes_no_mass_mean']:.3f}, median {extra['yes_no_mass_median']:.3f}; "
+              f"score > 0 for {100 * extra['share_yes_gold']:.1f}% of gold and "
+              f"{100 * extra['share_yes_non_gold']:.1f}% of non-gold options")
     else:
         print(f"cloze tokenization fallbacks: {extra['tokenization_fallbacks']}")
     return meta
@@ -286,10 +362,10 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", required=True, help="Hugging Face model id or local path")
     parser.add_argument("--split", required=True, help="evaluation split JSONL")
-    parser.add_argument("--format", required=True, choices=["mc", "cloze"])
+    parser.add_argument("--format", required=True, choices=["mc", "cloze", "verify"])
     parser.add_argument("--out", required=True, help="output prediction JSONL")
     parser.add_argument("--limit", type=int, help="score only the first N items")
-    parser.add_argument("--batch-size", type=int, help="items per forward pass (default: 64 mc, 32 cloze)")
+    parser.add_argument("--batch-size", type=int, help="items per forward pass (default: 64 mc, 32 cloze, 32 verify)")
     parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS, help="padded tokens per forward pass")
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args(argv)
