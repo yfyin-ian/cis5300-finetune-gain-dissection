@@ -6,7 +6,7 @@ Where the project stands. What each piece of code does lives in `docs/requiremen
 
 Milestone 2 is submitted; its files in `deliverables/milestone-2/` are frozen.
 
-- Fine-tuning Qwen3-1.7B (thinking off) on MedMCQA raises multiple-choice test accuracy from 46.1 to 66.0 on MedMCQA, from 42.7 to 51.3 on MedQA and from 52.5 to 59.2 on non-medical MMLU. Medical cloze accuracy does not move.
+- Fine-tuning Qwen3-1.7B (thinking off) on MedMCQA raises multiple-choice test accuracy from 46.1 to 66.0 on MedMCQA, from 42.7 to 51.3 on MedQA and from 52.5 to 59.2 on non-medical MMLU. Medical cloze accuracy does not move, but a linear probe on the model's hidden states, which sees the question and one candidate answer and no letters, rises from 40.6 to 54.2 on MedMCQA test (paired 95% CI of the gain [12.8, 14.5]); it also rises by 3.8 on non-medical MMLU test. See `research/format-vs-knowledge/experiments/2026-12-09-knowledge-probe/`.
 - Magnitude grafting recovers 91% of the MedMCQA gain at 10% of the parameters and 31% at 1%; see `research/minimal-weight-subset/`.
 - In the setting of Panigrahi et al. (2023), SGD fine-tuning with the embedding, LM head and final norm frozen reaches 62.4 on MedMCQA test (62.9 dev). No sparse graft keeps 95% of that accuracy: magnitude grafts up to 1% of the transformer blocks score at or below the base model on dev, and their learned mask (47,125 entries, 0.0033% of the blocks) scores 39.5 on test against 46.1 for the base model, because our fine-tuning loss lets it learn the answer format and lose the letter choice. With their letters-only loss the masks from 0.01% and 0.1% of the blocks reach 49.1-49.2 on dev (ratio 0.78, recovery 0.15-0.16) and the one from 0.001% collapses to 28.9; see `research/minimal-weight-subset/experiments/2026-12-08-panigrahi-setting/`.
 - With thinking on, the base model scores 6.7-12.8 points higher on dev than our log-prob letter score.
@@ -20,7 +20,7 @@ Milestone 2 is submitted; its files in `deliverables/milestone-2/` are frozen.
 ## Waiting on the user
 
 - The remaining Milestone 3 candidates. SGD retraining and the learned mask are done as the Panigrahi correction. Ranking over the transformer blocks only and ranking within each tensor (both on the AdamW checkpoint, no retraining) and retraining AdamW with an L1 penalty on the weight movement stay open; the user will instruct them in other sessions. Details of their method are in `papers/panigrahi-2023-skill-localization.md`.
-- How to measure knowledge now that the medical cloze gain is near zero, so medical cloze recovery has no usable value.
+- Whether the knowledge probe replaces cloze as the knowledge score for grafts. Each grafted model would need its own feature extraction and probe fit, about 4 minutes on `medmcqa_dev`.
 - Whether to stay with thinking off. Grafting needs per-item log-probability scores; fine-tuning with thinking on would need reasoning traces.
 - Whether to retrain on the answer letter alone; the current target also includes `<|im_end|>`, a format change the letter score does not see.
 
