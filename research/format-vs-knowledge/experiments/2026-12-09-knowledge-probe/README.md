@@ -4,7 +4,9 @@ Question: how much medical knowledge does the MedMCQA fine-tune add, measured wi
 
 Setup: the model reads a question and one candidate answer, with no option list and no letters. A linear probe on the hidden state at the last token picks the gold answer among the four candidates. Each model gets its own probe, fitted with the same procedure, and its accuracy is the model's knowledge score. A yes/no verification prompt per option is the behavioural cross-check.
 
-Conclusion: the fine-tune raises the probe score on MedMCQA by 13.1 points on dev (41.97 to 55.07, paired 95% CI [12.26, 13.95]) and 13.6 on test (40.60 to 54.21, [12.78, 14.47]), against an MC gain of 19.4 and 19.9. The probe sees no answer format on the model's side. Without the question the probe gains only 1.3 points on dev and 0.7 on test, so the gain depends on reading the question. Along the fine-tune, the first 20 steps move the mass on the letters A-D from 0.84 to 1.00 while the probe stays at 42.0-42.2; the probe then rises with MC accuracy until the last step. The probe also orders base models of three sizes as MC does (0.6B 34.4, 1.7B 42.0, 4B 52.8). The gain is not all medical: on non-medical MMLU the probe fitted on `mmlu_nonmed_dev` gains 3.8 points on `mmlu_nonmed_test` ([3.03, 4.60]), next to an MC gain of 6.75 there. On MedQA the probe gains 4.7 on test ([1.81, 7.78]), next to 8.6 for MC.
+Conclusion: the fine-tune raises the probe score on MedMCQA by 13.6 points on test (40.60 to 54.21, paired 95% CI [12.78, 14.47]; 13.1 on dev), next to a multiple-choice gain of 19.9. About 4 of those points are not medical knowledge: on non-medical MMLU test the probe gains 3.8 ([3.03, 4.60]). On MedQA test it gains 4.7 ([1.81, 7.78]), about the same as on non-medical MMLU. The remaining 10 or so points appear only on MedMCQA's own questions, so what the fine-tune learned beyond a general gain is that exam's material, and it does not carry over to USMLE questions.
+
+Four checks support reading the probe score as knowledge. Without the question the probe gains 0.7 points on test, so the gain depends on reading the question. A probe fitted on only 1,301 MedMCQA items still gains 12.7-14.4, so the smaller gains on MMLU and MedQA do not come from their small dev splits. The probe separates base models of three sizes (0.6B 34.4, 1.7B 42.0, 4B 52.8) more widely than cloze does (29.2, 33.5, 38.9). Along the fine-tune, the first 20 steps move the probability mass on the letters A-D from 0.84 to 1.00 while the probe stays at 42.0-42.2; the probe then rises together with multiple-choice accuracy until the last step.
 
 ## Setup
 
@@ -76,6 +78,18 @@ Probe "CV" is nested cross-validation within the split; "from MedMCQA" is the pr
 
 In nested CV on these two small splits, the inner split picks lambda 10, the largest value in the grid, in 13 of 20 folds. The MedMCQA probe transfers to MMLU better from the fine-tuned model (51.27) than from the base model (44.66), which inflates the transfer gain there; the CV probe within MMLU gains 2.0.
 
+### Probe fitted on a small split
+
+`mmlu_nonmed_dev` and `medqa_dev` have 1,301 and 1,000 items, against 16,947 in `medmcqa_dev`. To see whether a probe fitted on so few items would also show a smaller gain on MedMCQA, the probe was fitted on a random subset of `medmcqa_dev` (layer and lambda chosen on an inner 20% of the subset) and scored on the rest of `medmcqa_dev`, three subsets per size (`small_split_check.py`):
+
+| Items the probe is fitted on | Base | Fine-tuned | Fine-tuned − base |
+| --- | --- | --- | --- |
+| 1,000 | 37.5, 34.6, 39.3 | 49.5, 53.0, 52.4 | 12.0, 18.4, 13.1 |
+| 1,301 | 38.3, 39.1, 40.0 | 52.7, 52.4, 52.7 | 14.4, 13.3, 12.7 |
+| 4,000 | 41.6, 41.0, 41.2 | 53.5, 54.7, 53.8 | 11.9, 13.7, 12.7 |
+
+Both models lose 2-3 points of probe accuracy at 1,301 items and the gain stays at 13. The 18.4 at 1,000 items comes from one subset whose inner split chose layer 23 for the base model.
+
 ### Model size
 
 Base models, `medmcqa_dev`, probe `plain` in nested CV.
@@ -142,6 +156,8 @@ CUDA_VISIBLE_DEVICES=1 uv run --no-sync python code/finetune.py --train $S/medmc
 # Paired difference
 uv run --no-sync python code/score.py --gold $S/medmcqa_dev.jsonl --pred runs/2026-12-09-knowledge-probe/finetuned/medmcqa_dev.probe-plain.jsonl \
     --base runs/2026-12-09-knowledge-probe/base/medmcqa_dev.probe-plain.jsonl --json
+# Probe fitted on a small subset of medmcqa_dev
+CUDA_VISIBLE_DEVICES=0 uv run --no-sync python research/format-vs-knowledge/experiments/2026-12-09-knowledge-probe/small_split_check.py
 # trajectory.json and the figures
 uv run --no-sync --with matplotlib python research/format-vs-knowledge/experiments/2026-12-09-knowledge-probe/make_figures.py
 ```

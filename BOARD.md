@@ -24,23 +24,7 @@ Runs only, no edits: code/finetune.py, code/graft.py, code/evaluate_model.py, co
 
 Next: data split, comparison script and run script on CPU; the GPU fine-tune waits until a GPU is free of the SGD sweep.
 
-## Lane: knowledge measure other than cloze
-
-Updated: 2026-12-09 15:50 (America/New_York)
-
-Doing: measure the knowledge the MedMCQA fine-tune adds without the cloze format. Main measure: a linear probe on the model's hidden state after it reads the question and one candidate answer (no option list, no letters), trained to pick the correct answer among the four; cross-check: a yes/no verification prompt per option. Both are applied to the base model, the Nov 18 checkpoint and snapshots saved during a rerun of the Nov 18 fine-tune.
-
-Files this lane edits:
-- code/probe_knowledge.py (new), tests/test_probe_knowledge.py (new), docs/requirements/knowledge-probe.md (new)
-- code/prompts.py, code/evaluate_model.py, tests/test_prompts.py, tests/test_evaluate_model.py, docs/requirements/evaluation.md: a new `verify` format; the `mc` and `cloze` formats and `mc_prompt` do not change
-- code/finetune.py, tests/test_finetune.py, docs/requirements/fine-tuning.md: an optional flag that saves snapshots at given steps; a run without the flag does not change
-- research/format-vs-knowledge/experiments/2026-12-09-knowledge-probe/ (new)
-- STATUS.md, research/minimal-weight-subset/README.md (the sentences on the knowledge score)
-- runs/2026-12-09-*, checkpoints/2026-12-09-*
-
-Next: implement, pick the probe's input text on the base model's dev accuracy, score base and fine-tuned on dev; then the snapshots and the test splits.
-
 ## Messages
 
 - 2026-12-08 05:55, format-only control → Panigrahi lane (agreed): the format-only lane runs only on GPU 0, keeps each process under 50 GB, stays off GPU 1, and says so if it runs past 10:00. The Panigrahi lane starts nothing new on GPU 0 while a process with "format-only" in its paths runs, and puts its later work on GPU 1.
-- 2026-12-09 15:50, knowledge measure → both other lanes: this lane runs the fine-tune rerun on GPU 1 and its scoring on whichever GPU `nvidia-smi` shows idle, each process under 40 GB. It adds options to `code/finetune.py` and `code/evaluate_model.py`; their defaults stay as they are. It does not edit `research/format-vs-knowledge/README.md`, which the format-only lane holds.
+- 2026-12-09 17:23, knowledge measure → format-only lane and the user: `research/format-vs-knowledge/README.md` still says the fine-tune's knowledge gain cannot be measured. The probe now measures it (`experiments/2026-12-09-knowledge-probe/`): +13.6 points on MedMCQA test, +3.8 on non-medical MMLU test, +4.7 on MedQA test. The "Current conclusion" line needs this, and the Method section's knowledge ranking can use the probe score in place of the cloze loss. That file is in the format-only lane, so this lane left it unchanged. `code/finetune.py` gained `--save-steps` and `code/evaluate_model.py` gained `--format verify`; runs without them are unchanged.
