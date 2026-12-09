@@ -148,3 +148,68 @@ def test_sgd_training_never_changes_frozen_tensors(tmp_path):
     assert torch.equal(after["model.norm.weight"], before["model.norm.weight"])
     assert not torch.equal(after["model.layers.0.mlp.up_proj.weight"], before["model.layers.0.mlp.up_proj.weight"])
     assert type(trainer.optimizer.optimizer if hasattr(trainer.optimizer, "optimizer") else trainer.optimizer).__name__ == "SGD"
+
+
+def test_save_steps_writes_bf16_snapshots_without_touching_fp32_weights(tmp_path):
+    import torch
+
+    assert finetune.parse_steps(None) == [] and finetune.parse_steps("4,2,2") == [2, 4]
+    model = tiny_qwen3()
+    examples = []
+    for i in range(8):
+        ids = [(5 * i + j) % 60 for j in range(6)] + [32 + i % 4, 63]
+        examples.append({"input_ids": ids, "labels": [-100] * 6 + ids[-2:]})
+    args = finetune.parse_args(["--train", "t", "--eval", "e", "--out", "o", "--lr", "1e-2",
+                                "--batch-size", "4", "--micro-batch", "2", "--max-steps", "3"])
+    ta = finetune.training_arguments(args, tmp_path, 2, bf16=False, use_cpu=True, eval_strategy="no",
+                                     dataloader_num_workers=0)
+    trainer = finetune.make_trainer_class()(
+        model=model, args=ta, train_dataset=examples,
+        data_collator=lambda batch: finetune.collate_left_padded(batch, 0),
+    )
+    saved = {}
+
+    class Record(transformers.TrainerCallback):
+        def on_step_end(self, args, state, control, model=None, **kwargs):
+            saved[state.global_step] = {n: p.detach().clone() for n, p in model.state_dict().items()}
+
+    trainer.add_callback(finetune.make_snapshot_callback([1, 3], tmp_path, tokenizer=None))
+    trainer.add_callback(Record())
+    trainer.train()
+
+    assert sorted(p.name for p in (tmp_path / "steps").iterdir()) == ["step-1", "step-3"]
+    assert all(p.dtype == torch.float32 for p in model.parameters())
+    for step in (1, 3):
+        snapshot = transformers.Qwen3ForCausalLM.from_pretrained(tmp_path / "steps" / f"step-{step}",
+                                                                 dtype=torch.bfloat16)
+        for name, tensor in snapshot.state_dict().items():
+            assert tensor.dtype == torch.bfloat16
+            assert torch.equal(tensor, saved[step][name].to(torch.bfloat16)), name
+    # The snapshot after step 1 differs from the final weights: training went on.
+    first = transformers.Qwen3ForCausalLM.from_pretrained(tmp_path / "steps" / "step-1", dtype=torch.bfloat16)
+    assert not torch.equal(first.model.layers[0].mlp.up_proj.weight,
+                           model.model.layers[0].mlp.up_proj.weight.detach().to(torch.bfloat16))
+
+
+def test_snapshots_do_not_change_the_training_run(tmp_path):
+    import torch
+
+    def run(callbacks_dir):
+        model = tiny_qwen3()
+        examples = [{"input_ids": [(3 * i + j) % 60 for j in range(6)] + [32 + i % 4, 63],
+                     "labels": [-100] * 6 + [32 + i % 4, 63]} for i in range(8)]
+        args = finetune.parse_args(["--train", "t", "--eval", "e", "--out", "o", "--lr", "1e-2",
+                                    "--batch-size", "4", "--micro-batch", "4", "--max-steps", "4"])
+        ta = finetune.training_arguments(args, tmp_path / "log", 2, bf16=False, use_cpu=True,
+                                         eval_strategy="no", dataloader_num_workers=0)
+        trainer = finetune.make_trainer_class()(
+            model=model, args=ta, train_dataset=examples,
+            data_collator=lambda batch: finetune.collate_left_padded(batch, 0),
+        )
+        if callbacks_dir is not None:
+            trainer.add_callback(finetune.make_snapshot_callback([1, 2, 3], callbacks_dir, tokenizer=None))
+        trainer.train()
+        return {n: p.detach().clone() for n, p in model.named_parameters()}
+
+    plain, with_snapshots = run(None), run(tmp_path / "out")
+    assert all(torch.equal(plain[n], with_snapshots[n]) for n in plain)

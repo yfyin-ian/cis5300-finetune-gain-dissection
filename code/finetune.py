@@ -37,6 +37,11 @@ in --out (the checkpoint to load and evaluate), and the fp32 master weights in
 --out/fp32 (exact weight updates for grafting; small updates partly round away
 in bf16).
 
+--save-steps 10,20,40 also saves snapshots during training: after each listed
+optimizer step, a bf16 copy of the current weights plus the tokenizer goes to
+--out/steps/step-<n>/, loadable like the final model. The copy is built tensor
+by tensor on the CPU, so the fp32 master weights being trained are untouched.
+
 Usage:
   CUDA_VISIBLE_DEVICES=1 uv run --no-sync python code/finetune.py \\
       --train data/splits/medmcqa_train.jsonl \\
@@ -281,6 +286,54 @@ def make_trainer_class():
     return CompletionTrainer
 
 
+def parse_steps(text: str | None) -> list[int]:
+    """Parse "10,20,40" into sorted unique positive step numbers; None or "" gives []."""
+    if not text:
+        return []
+    steps = sorted({int(part) for part in text.split(",") if part.strip()})
+    if steps and steps[0] < 1:
+        raise ValueError(f"--save-steps must be positive, got {text!r}")
+    return steps
+
+
+def save_bf16_snapshot(model, tokenizer, path: Path) -> None:
+    """Save a bf16 copy of the model's current weights plus the tokenizer to path.
+
+    Each tensor is copied to the CPU and cast there, so the live (fp32) model
+    and its optimizer state are not modified. A tensor shared by two names (the
+    tied embedding / LM head) is saved once, as save_pretrained does.
+    """
+    import torch
+
+    state, seen = {}, set()
+    for name, tensor in model.state_dict().items():
+        if tensor.data_ptr() in seen:
+            continue
+        seen.add(tensor.data_ptr())
+        state[name] = tensor.detach().to("cpu", torch.bfloat16, copy=True)
+    path.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(path, state_dict=state, safe_serialization=True)
+    if tokenizer is not None:
+        tokenizer.save_pretrained(path)
+
+
+def make_snapshot_callback(steps: list[int], out: Path, tokenizer):
+    """A TrainerCallback that saves a bf16 snapshot to out/steps/step-<n>/ after each listed step."""
+    from transformers import TrainerCallback
+
+    wanted = set(steps)
+
+    class SnapshotCallback(TrainerCallback):
+        def on_step_end(self, args, state, control, model=None, **kwargs):
+            if state.global_step in wanted and state.is_world_process_zero:
+                path = out / "steps" / f"step-{state.global_step}"
+                save_bf16_snapshot(model, tokenizer, path)
+                print(f"saved snapshot to {path}", flush=True)
+            return control
+
+    return SnapshotCallback()
+
+
 def training_arguments(args, log_dir: Path, steps_per_epoch: int, **overrides):
     """The TrainingArguments for a run; overrides replace single fields (tests run on CPU)."""
     from transformers import TrainingArguments
@@ -348,6 +401,8 @@ def parse_args(argv=None):
     p.add_argument("--gradient-checkpointing", action="store_true")
     p.add_argument("--no-fp32-copy", action="store_true", help="skip saving fp32 master weights to --out/fp32")
     p.add_argument("--limit", type=int, default=None, help="use only the first N training items (smoke tests)")
+    p.add_argument("--save-steps", default=None,
+                   help="comma-separated optimizer steps after which a bf16 snapshot goes to --out/steps/step-<n>/")
     return p.parse_args(argv)
 
 
@@ -390,6 +445,9 @@ def main(argv=None):
         eval_dataset=[strip(e) for e in eval_examples],
         data_collator=lambda batch: collate_left_padded(batch, pad_id),
     )
+    snapshot_steps = parse_steps(args.save_steps)
+    if snapshot_steps:
+        trainer.add_callback(make_snapshot_callback(snapshot_steps, out, tokenizer))
 
     groups = decay_groups(model)
     (log_dir / "run_config.json").write_text(json.dumps(
