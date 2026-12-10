@@ -77,6 +77,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import evaluate_model  # noqa: E402
 import finetune  # noqa: E402
+from finetune import letter_loss  # noqa: E402
 import graft  # noqa: E402
 
 SIGMOID_BIAS = 10.0
@@ -104,31 +105,6 @@ def base_mask(deltas: dict[str, torch.Tensor], fraction: float) -> tuple[dict[st
     info = {"fraction": fraction, "eligible_total": total, "k": k,
             "kth_largest": graft._bits_to_float(bits), "size": sum(int(m.sum()) for m in masks.values())}
     return masks, info
-
-
-def letter_loss(model, batch: dict, num_items: int | None = None):
-    """Cross-entropy over the four logits of A-D at the answer position, nothing on <|im_end|>.
-
-    The analogue of the label-word loss of Panigrahi et al.'s GPT-2 runs. Rows
-    are left-padded as in finetune.completion_loss, so the logits at position
-    -3 predict the letter. Returns (loss, outputs, per-row losses [rows, 1],
-    letter correct [rows]); the loss is the sum over rows divided by num_items
-    (default: the number of rows).
-    """
-    import torch.nn.functional as F
-
-    outputs = model(
-        input_ids=batch["input_ids"],
-        attention_mask=batch["attention_mask"],
-        position_ids=batch["position_ids"],
-        logits_to_keep=3,
-        use_cache=False,
-    )
-    letters = outputs.logits[:, 0, finetune.LETTER_IDS].float()
-    target = batch["labels"][:, -2] - finetune.LETTER_IDS[0]
-    per_row = F.cross_entropy(letters, target, reduction="none")
-    loss = per_row.sum() / (num_items if num_items is not None else len(per_row))
-    return loss, outputs, per_row.detach().unsqueeze(1), letters.argmax(-1) == target
 
 
 class MaskLearner:

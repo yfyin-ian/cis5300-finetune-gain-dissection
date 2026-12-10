@@ -26,7 +26,8 @@ On one A100, building a graft takes under 2 seconds; scoring it on the three dev
 ## 代码
 
 - code/graft.py: weight_delta, eligible_deltas, kth_largest_bits, magnitude_threshold, graft_masks, apply_graft, graft_breakdown, main
-- code/learn_graft_mask.py: soft_mask, rounded_mask, base_mask, letter_loss, MaskLearner, save_mask, load_mask, main
+- code/learn_graft_mask.py: soft_mask, rounded_mask, base_mask, MaskLearner, save_mask, load_mask, main
+- code/finetune.py: letter_loss
 
 ## 测试
 

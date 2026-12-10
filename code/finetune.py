@@ -37,6 +37,29 @@ in --out (the checkpoint to load and evaluate), and the fp32 master weights in
 --out/fp32 (exact weight updates for grafting; small updates partly round away
 in bf16).
 
+--objective picks the training target; "completion" (the default) is the
+one described above. The other three:
+  letters: same input ids, label on the letter only; the loss is the
+      cross-entropy over the four logits of A-D at the answer position
+      (letter_loss), mean over the rows of the effective batch. The log also
+      shows, untrained, the full-vocabulary loss on the letter and on
+      <|im_end|>.
+  answer-text: the cloze prompt (prompts.cloze_prompt, no chat template, no
+      options) followed by the gold option's text, tokenized as
+      evaluate_model.cloze_tokens does; labels on the answer tokens only, no
+      terminator. Full-vocabulary cross-entropy, mean over the labeled tokens
+      of the effective batch.
+  letter-explanation: prompt, letter, "\\n" + MedMCQA's explanation,
+      <|im_end|>, with labels on everything after the prompt. The row loss is
+      0.5 x the loss on the letter + 0.5 x the mean loss over the tokens after
+      it; the batch loss is the mean over rows. Items without an explanation
+      get the completion example (and loss). Explanations longer than
+      --max-explanation-tokens are cut there and get no <|im_end|>. They are
+      read from the cached source dataset (openlifescienceai/medmcqa, column
+      "exp"), whitespace collapsed, and joined to our items by id.
+For answer-text and letter-explanation the labeled positions differ per row,
+so logits_to_keep covers the most labeled tokens of any row plus one.
+
 --save-steps 10,20,40 also saves snapshots during training: after each listed
 optimizer step, a bf16 copy of the current weights plus the tokenizer goes to
 --out/steps/step-<n>/, loadable like the final model. The copy is built tensor
@@ -93,40 +116,141 @@ def prompt_ids(tokenizer, item: dict) -> list[int]:
     return tokenizer.encode(prompts.mc_prompt(tokenizer, item), add_special_tokens=False)
 
 
-def build_example(tokenizer, item: dict, max_length: int) -> dict:
-    """One training example: input ids, labels and whether it was truncated.
+def fit_prompt(tokenizer, item: dict, encode, n_target: int, max_length: int) -> tuple[dict, list[int], bool]:
+    """Shorten the question until encode(item) + n_target tokens fit in max_length.
 
+    Tokens are dropped from the start of the question (never from the
+    instruction, the options or the target). Returns (the possibly shortened
+    item, its prompt ids, whether it was truncated).
+    """
+    ids = encode(item)
+    if len(ids) + n_target <= max_length:
+        return item, ids, False
+    question = tokenizer.encode(item["question"], add_special_tokens=False)
+    drop = len(ids) + n_target - max_length
+    # Re-tokenizing the shortened question can shift a token or two, so
+    # drop a little more until the whole prompt fits.
+    while True:
+        short = dict(item, question=tokenizer.decode(question[drop:]))
+        ids = encode(short)
+        if len(ids) + n_target <= max_length:
+            return short, ids, True
+        drop += 1
+        if drop >= len(question):
+            raise ValueError(f"{item['id']}: options alone exceed max_length={max_length}")
+
+
+def build_example(tokenizer, item: dict, max_length: int, objective: str = "completion") -> dict:
+    """One multiple-choice training example: input ids, labels and whether it was truncated.
+
+    Input: prompt, gold letter, <|im_end|>. Labels: the letter and <|im_end|>
+    (objective "completion") or the letter alone (objective "letters").
     If prompt + completion is longer than max_length, tokens are dropped from
-    the start of the question (never from the instruction, the options or the
-    completion) until it fits.
+    the start of the question until it fits.
     """
     target = completion_ids(tokenizer, item)
-    ids = prompt_ids(tokenizer, item)
-    truncated = False
-    if len(ids) + len(target) > max_length:
-        truncated = True
-        question = tokenizer.encode(item["question"], add_special_tokens=False)
-        drop = len(ids) + len(target) - max_length
-        # Re-tokenizing the shortened question can shift a token or two, so
-        # drop a little more until the whole prompt fits.
-        while True:
-            short = dict(item, question=tokenizer.decode(question[drop:]))
-            ids = prompt_ids(tokenizer, short)
-            if len(ids) + len(target) <= max_length:
-                break
-            drop += 1
-            if drop >= len(question):
-                raise ValueError(f"{item['id']}: options alone exceed max_length={max_length}")
+    _, ids, truncated = fit_prompt(tokenizer, item, lambda it: prompt_ids(tokenizer, it), len(target), max_length)
+    labels = target if objective == "completion" else [target[0], IGNORE]
     return {
         "input_ids": ids + target,
-        "labels": [IGNORE] * len(ids) + target,
+        "labels": [IGNORE] * len(ids) + labels,
         "truncated": truncated,
     }
 
 
-def build_examples(tokenizer, items: list[dict], max_length: int) -> tuple[list[dict], dict]:
+def build_answer_text_example(tokenizer, item: dict, max_length: int) -> dict:
+    """Cloze prompt + the gold option's text, tokenized exactly as evaluation's cloze scoring does.
+
+    Labels sit on the continuation tokens only; there is no terminator token.
+    """
+    import evaluate_model
+
+    continuation = prompts.cloze_continuations(item)[item["answer"]]
+    split = lambda it: evaluate_model.cloze_tokens(tokenizer, prompts.cloze_prompt(it), continuation)  # noqa: E731
+    _, cont, _ = split(item)
+    short, _, truncated = fit_prompt(tokenizer, item, lambda it: split(it)[0], len(cont), max_length)
+    ids, cont, fell_back = split(short)
+    assert len(ids) + len(cont) <= max_length, item["id"]
+    return {
+        "input_ids": ids + cont,
+        "labels": [IGNORE] * len(ids) + cont,
+        "truncated": truncated,
+        "cloze_fallback": fell_back,
+    }
+
+
+def build_letter_explanation_example(tokenizer, item: dict, max_length: int, explanation: str | None,
+                                     max_explanation_tokens: int) -> dict:
+    """Prompt, gold letter, "\\n" + explanation, <|im_end|>; labels on everything after the prompt.
+
+    Without an explanation this is the completion example. An explanation
+    longer than max_explanation_tokens is cut there and the example gets no
+    <|im_end|>, so the model is not taught to stop mid-sentence.
+    """
+    if not explanation:
+        example = build_example(tokenizer, item, max_length)
+        return dict(example, explanation_tokens=None, cut=False)
+    letter, im_end = completion_ids(tokenizer, item)
+    text = tokenizer.encode("\n" + explanation, add_special_tokens=False)
+    cut = len(text) > max_explanation_tokens
+    target = [letter] + (text[:max_explanation_tokens] if cut else text + [im_end])
+    _, ids, truncated = fit_prompt(tokenizer, item, lambda it: prompt_ids(tokenizer, it), len(target), max_length)
+    return {
+        "input_ids": ids + target,
+        "labels": [IGNORE] * len(ids) + target,
+        "truncated": truncated,
+        "explanation_tokens": len(text),
+        "cut": cut,
+    }
+
+
+def clean_explanation(text) -> str | None:
+    """Collapse runs of whitespace to one space and strip; empty or missing gives None."""
+    if text is None:
+        return None
+    text = " ".join(str(text).split())
+    return text or None
+
+
+def load_explanations() -> dict[str, str]:
+    """MedMCQA explanations ("exp") by our item id, from the cached source dataset.
+
+    Our ids are "medmcqa-<source row id>" over the pooled train and validation
+    splits (code/prepare_data.py: medmcqa_items). Rows without an explanation
+    are left out.
+    """
+    from datasets import load_dataset
+
+    raw = load_dataset("openlifescienceai/medmcqa")
+    explanations = {}
+    for split in ("train", "validation"):
+        for row_id, exp in zip(raw[split]["id"], raw[split]["exp"]):
+            text = clean_explanation(exp)
+            if text is not None:
+                explanations[f"medmcqa-{row_id}"] = text
+    return explanations
+
+
+def percentiles(values: list[int]) -> dict:
+    values = sorted(values)
+    n = len(values)
+    return {"mean": round(sum(values) / n, 1), "median": values[n // 2],
+            "p90": values[min(n - 1, int(0.9 * n))], "p99": values[min(n - 1, int(0.99 * n))], "max": values[-1]}
+
+
+def build_examples(tokenizer, items: list[dict], max_length: int, objective: str = "completion",
+                   explanations: dict[str, str] | None = None,
+                   max_explanation_tokens: int = 256) -> tuple[list[dict], dict]:
     """Build examples for a list of items and return length statistics."""
-    examples = [build_example(tokenizer, item, max_length) for item in items]
+    if objective in ("completion", "letters"):
+        examples = [build_example(tokenizer, item, max_length, objective) for item in items]
+    elif objective == "answer-text":
+        examples = [build_answer_text_example(tokenizer, item, max_length) for item in items]
+    elif objective == "letter-explanation":
+        examples = [build_letter_explanation_example(tokenizer, item, max_length, (explanations or {}).get(item["id"]),
+                                                     max_explanation_tokens) for item in items]
+    else:
+        raise ValueError(f"unknown objective {objective!r}")
     lengths = sorted(len(e["input_ids"]) for e in examples)
     n = len(lengths)
     stats = {
@@ -137,6 +261,15 @@ def build_examples(tokenizer, items: list[dict], max_length: int) -> tuple[list[
         "p99_length": lengths[min(n - 1, int(0.99 * n))],
         "max_length": lengths[-1],
     }
+    if objective == "answer-text":
+        stats["cloze_fallbacks"] = sum(e["cloze_fallback"] for e in examples)
+        stats["answer_tokens"] = percentiles([sum(label != IGNORE for label in e["labels"]) for e in examples])
+    if objective == "letter-explanation":
+        with_exp = [e["explanation_tokens"] for e in examples if e["explanation_tokens"] is not None]
+        stats["with_explanation"] = len(with_exp)
+        stats["explanation_tokens"] = percentiles(with_exp) if with_exp else None
+        stats["cut"] = sum(e["cut"] for e in examples)
+        stats["max_explanation_tokens"] = max_explanation_tokens
     return examples, stats
 
 
@@ -192,6 +325,7 @@ def decay_groups(model) -> dict[str, list[str]]:
 
 
 LETTER_IDS = [32, 33, 34, 35]  # token ids of "A".."D" in the Qwen3 tokenizer
+IM_END_ID = 151645  # <|im_end|> in the Qwen3 tokenizer
 
 
 def completion_loss(model, batch: dict, num_items_in_batch=None):
@@ -231,7 +365,225 @@ def completion_loss(model, batch: dict, num_items_in_batch=None):
     return loss, outputs, per_token.detach(), letter_correct
 
 
-def make_trainer_class():
+def letter_loss(model, batch: dict, num_items: int | None = None):
+    """Cross-entropy over the four logits of A-D at the answer position, nothing on <|im_end|>.
+
+    The analogue of the label-word loss of Panigrahi et al.'s GPT-2 runs. Rows
+    are left-padded as in completion_loss, so the logits at position -3
+    predict the letter. Returns (loss, outputs, per-row losses [rows, 1],
+    letter correct [rows]); the loss is the sum over rows divided by num_items
+    (default: the number of rows).
+    """
+    import torch.nn.functional as F
+
+    outputs = model(
+        input_ids=batch["input_ids"],
+        attention_mask=batch["attention_mask"],
+        position_ids=batch["position_ids"],
+        logits_to_keep=3,
+        use_cache=False,
+    )
+    letters = outputs.logits[:, 0, LETTER_IDS].float()
+    target = batch["labels"][:, -2] - LETTER_IDS[0]
+    per_row = F.cross_entropy(letters, target, reduction="none")
+    loss = per_row.sum() / (num_items if num_items is not None else len(per_row))
+    return loss, outputs, per_row.detach().unsqueeze(1), letters.argmax(-1) == target
+
+
+def labeled_logits(model, batch: dict):
+    """Logits at the positions that predict a labeled token, and those tokens.
+
+    Rows are left-padded and every row's labels are its last tokens, so with
+    k the most labeled tokens in any row, the last k + 1 positions hold every
+    logit needed (logits_to_keep=k + 1), as in evaluate_model.score_cloze.
+    The model is called through its forward so the Trainer's bf16 autocast
+    applies. Returns (logits [n, vocab] in float32, targets [n], row index
+    [n], first [n]: True where the target is its row's first labeled token,
+    model outputs).
+    """
+    labels = batch["labels"]
+    k = int((labels != IGNORE).sum(-1).max())
+    outputs = model(
+        input_ids=batch["input_ids"],
+        attention_mask=batch["attention_mask"],
+        position_ids=batch["position_ids"],
+        logits_to_keep=k + 1,
+        use_cache=False,
+    )
+    shifted = labels[:, -k:]
+    mask = shifted != IGNORE
+    logits = outputs.logits[:, :-1][mask].float()
+    rows = mask.nonzero()[:, 0]
+    first = (mask.cumsum(-1) == 1)[mask]
+    return logits, shifted[mask], rows, first, outputs
+
+
+def answer_text_loss(model, batch: dict, num_items=None):
+    """Full-vocabulary cross-entropy over the labeled tokens, summed and divided by num_items.
+
+    During training num_items is the number of labeled tokens in the
+    accumulated batch, so the loss is the mean over its tokens; without it
+    (eval) the mean over the micro-batch's tokens. Returns (loss, outputs,
+    per-token losses [n]).
+    """
+    import torch.nn.functional as F
+
+    logits, targets, _, _, outputs = labeled_logits(model, batch)
+    per_token = F.cross_entropy(logits, targets, reduction="none")
+    loss = per_token.sum() / (num_items if num_items is not None else len(per_token))
+    return loss, outputs, per_token.detach()
+
+
+def letter_explanation_loss(model, batch: dict, num_items=None):
+    """Per row: 0.5 x cross-entropy on the letter + 0.5 x mean cross-entropy over the tokens after it.
+
+    The batch loss is the sum over rows divided by num_items (the rows of the
+    accumulated batch during training; the micro-batch's rows by default). A
+    row whose only token after the letter is <|im_end|> gets the completion
+    loss. Returns (loss, outputs, stats) where stats holds detached per-row
+    letter losses and letter correct, and per-token losses of the tokens after
+    the letter with whether each is <|im_end|>.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    logits, targets, rows, first, outputs = labeled_logits(model, batch)
+    per_token = F.cross_entropy(logits, targets, reduction="none")
+    n_rows = batch["input_ids"].shape[0]
+    rest = ~first
+    rest_sum = torch.zeros(n_rows, device=per_token.device).index_add(0, rows[rest], per_token[rest])
+    rest_count = torch.zeros(n_rows, device=per_token.device).index_add(
+        0, rows[rest], torch.ones_like(per_token[rest]))
+    letter = per_token[first]  # one per row, in row order
+    per_row = 0.5 * letter + 0.5 * rest_sum / rest_count
+    loss = per_row.sum() / (num_items if num_items is not None else n_rows)
+    letter_logits = logits[first][:, LETTER_IDS]
+    stats = {
+        "letter": letter.detach(),
+        "correct": letter_logits.argmax(-1) == targets[first] - LETTER_IDS[0],
+        "rest": per_token[rest].detach(),
+        "rest_is_im_end": targets[rest] == IM_END_ID,
+    }
+    return loss, outputs, stats
+
+
+OBJECTIVES = ["completion", "letters", "answer-text", "letter-explanation"]
+
+
+def objective_loss(objective: str, model, batch: dict, num_items=None):
+    """(loss, outputs, log sums) for an objective other than completion.
+
+    Log sums map a log field name to (sum, count) tensors over the micro-batch.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    def pair(values, count=None):
+        values = values.float()
+        return values.sum(), torch.tensor(float(len(values) if count is None else count), device=values.device)
+
+    if objective == "letters":
+        loss, outputs, per_row, correct = letter_loss(model, batch, num_items)
+        with torch.no_grad():
+            # Full-vocabulary loss on the letter and on <|im_end|>, monitored but not trained.
+            logits = outputs.logits[:, :2, :].float()
+            full = F.cross_entropy(logits.reshape(-1, logits.size(-1)), batch["input_ids"][:, -2:].reshape(-1),
+                                   reduction="none").view(-1, 2)
+        sums = {"letter_loss": pair(per_row[:, 0]), "letter_acc": pair(correct),
+                "letter_full_vocab_loss": pair(full[:, 0]), "im_end_loss": pair(full[:, 1])}
+    elif objective == "answer-text":
+        loss, outputs, per_token = answer_text_loss(model, batch, num_items)
+        sums = {"token_loss": pair(per_token)}
+    elif objective == "letter-explanation":
+        loss, outputs, stats = letter_explanation_loss(model, batch, num_items)
+        is_end = stats["rest_is_im_end"]
+        sums = {"letter_loss": pair(stats["letter"]), "letter_acc": pair(stats["correct"]),
+                "explanation_loss": pair(stats["rest"][~is_end]), "im_end_loss": pair(stats["rest"][is_end])}
+    else:
+        raise ValueError(f"unknown objective {objective!r}")
+    return loss, outputs, sums
+
+
+def make_trainer_class(objective: str = "completion"):
+    if objective != "completion":
+        return make_objective_trainer_class(objective)
+    return make_completion_trainer_class()
+
+
+def log_progress(trainer, logs: dict) -> None:
+    """Add elapsed time, throughput, ETA and peak GPU memory to a train log line."""
+    import torch
+
+    if trainer._t0 is not None and trainer.state.global_step > 0:
+        elapsed = time.time() - trainer._t0
+        sequences = trainer.state.global_step * trainer.args.train_batch_size * trainer.args.gradient_accumulation_steps
+        logs["elapsed_min"] = round(elapsed / 60, 2)
+        logs["seq_per_s"] = round(sequences / elapsed, 1)
+        logs["eta_min"] = round((trainer.state.max_steps - trainer.state.global_step) * elapsed / trainer.state.global_step / 60, 1)
+        logs["peak_mem_gb"] = round(torch.cuda.max_memory_allocated() / 2**30, 1)
+
+
+def make_objective_trainer_class(objective: str):
+    """HF Trainer for the letters, answer-text and letter-explanation objectives.
+
+    num_items_in_batch is set explicitly: the number of rows in the
+    accumulated batch for letters and letter-explanation (a mean over rows),
+    the number of labeled tokens for answer-text (a mean over tokens). Every
+    train and eval log line reports the objective's log sums since the last
+    line as means.
+    """
+    import torch
+    from transformers import Trainer
+
+    if objective not in OBJECTIVES[1:]:
+        raise ValueError(f"unknown objective {objective!r}")
+
+    class ObjectiveTrainer(Trainer):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._sums = {True: {}, False: {}}  # keyed by model.training
+            self._t0 = None
+
+        def _get_num_items_in_batch(self, batch_samples, device):
+            # The Trainer calls this for every accumulated training batch
+            # (get_batch_samples) and for every eval batch (prediction_step).
+            if not batch_samples:
+                return None
+            if objective == "answer-text":
+                count = sum(int((b["labels"] != IGNORE).sum()) for b in batch_samples)
+            else:
+                count = sum(b["input_ids"].shape[0] for b in batch_samples)
+            return torch.tensor(count, device=device)
+
+        def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+            if self._t0 is None and model.training:
+                self._t0 = time.time()
+            loss, outputs, sums = objective_loss(objective, model, inputs, num_items_in_batch)
+            running = self._sums[model.training]
+            for name, (total, count) in sums.items():
+                if name in running:
+                    running[name] = (running[name][0] + total, running[name][1] + count)
+                else:
+                    running[name] = (total, count)
+            return (loss, outputs) if return_outputs else loss
+
+        def _pop_sums(self, training: bool, prefix: str) -> dict:
+            sums, self._sums[training] = self._sums[training], {}
+            return {f"{prefix}{name}": round(total.item() / count.item(), 4)
+                    for name, (total, count) in sums.items() if count.item() > 0}
+
+        def log(self, logs, start_time=None):
+            if "loss" in logs:
+                logs.update(self._pop_sums(True, ""))
+                log_progress(self, logs)
+            if "eval_loss" in logs:
+                logs.update(self._pop_sums(False, "eval_"))
+            super().log(logs, start_time)
+
+    return ObjectiveTrainer
+
+
+def make_completion_trainer_class():
     import torch
     from transformers import Trainer
 
@@ -272,13 +624,7 @@ def make_trainer_class():
         def log(self, logs, start_time=None):
             if "loss" in logs:
                 logs.update(self._pop_sums(True, ""))
-                if self._t0 is not None and self.state.global_step > 0:
-                    elapsed = time.time() - self._t0
-                    sequences = self.state.global_step * self.args.train_batch_size * self.args.gradient_accumulation_steps
-                    logs["elapsed_min"] = round(elapsed / 60, 2)
-                    logs["seq_per_s"] = round(sequences / elapsed, 1)
-                    logs["eta_min"] = round((self.state.max_steps - self.state.global_step) * elapsed / self.state.global_step / 60, 1)
-                    logs["peak_mem_gb"] = round(torch.cuda.max_memory_allocated() / 2**30, 1)
+                log_progress(self, logs)
             if "eval_loss" in logs:
                 logs.update(self._pop_sums(False, "eval_"))
             super().log(logs, start_time)
@@ -401,6 +747,10 @@ def parse_args(argv=None):
     p.add_argument("--gradient-checkpointing", action="store_true")
     p.add_argument("--no-fp32-copy", action="store_true", help="skip saving fp32 master weights to --out/fp32")
     p.add_argument("--limit", type=int, default=None, help="use only the first N training items (smoke tests)")
+    p.add_argument("--objective", choices=OBJECTIVES, default="completion",
+                   help="training target; see the module docstring")
+    p.add_argument("--max-explanation-tokens", type=int, default=256,
+                   help="letter-explanation: cut longer explanations here, with no <|im_end|>")
     p.add_argument("--save-steps", default=None,
                    help="comma-separated optimizer steps after which a bf16 snapshot goes to --out/steps/step-<n>/")
     return p.parse_args(argv)
@@ -422,8 +772,10 @@ def main(argv=None):
     tokenizer = AutoTokenizer.from_pretrained(args.model)
 
     t0 = time.time()
-    train_examples, train_stats = build_examples(tokenizer, read_jsonl(args.train, args.limit), args.max_length)
-    eval_examples, eval_stats = build_examples(tokenizer, read_jsonl(args.eval, args.eval_items), args.max_length)
+    explanations = load_explanations() if args.objective == "letter-explanation" else None
+    build = dict(objective=args.objective, explanations=explanations, max_explanation_tokens=args.max_explanation_tokens)
+    train_examples, train_stats = build_examples(tokenizer, read_jsonl(args.train, args.limit), args.max_length, **build)
+    eval_examples, eval_stats = build_examples(tokenizer, read_jsonl(args.eval, args.eval_items), args.max_length, **build)
     print(f"built examples in {time.time() - t0:.0f}s", flush=True)
     print("train lengths:", json.dumps(train_stats), flush=True)
     print("eval lengths:", json.dumps(eval_stats), flush=True)
@@ -438,7 +790,7 @@ def main(argv=None):
 
     pad_id = tokenizer.pad_token_id
     strip = lambda e: {"input_ids": e["input_ids"], "labels": e["labels"]}  # noqa: E731
-    trainer = make_trainer_class()(
+    trainer = make_trainer_class(args.objective)(
         model=model,
         args=training_args,
         train_dataset=[strip(e) for e in train_examples],

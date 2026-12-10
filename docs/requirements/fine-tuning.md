@@ -2,7 +2,14 @@
 
 ## 现在
 
-`code/finetune.py` fine-tunes Qwen3-1.7B on `medmcqa_train` in the multiple-choice format. Each example is the evaluation prompt (`prompts.mc_prompt`) followed by the gold letter and `<|im_end|>`; the loss covers only those two tokens. Training keeps fp32 master weights with bf16 autocast, and the gradient norm is clipped at 1.0 (the Hugging Face Trainer default) in every run.
+`code/finetune.py` fine-tunes Qwen3-1.7B on `medmcqa_train`. `--objective` sets the training target:
+
+- `completion` (default): the multiple-choice evaluation prompt (`prompts.mc_prompt`) followed by the gold letter and `<|im_end|>`; the loss is the full-vocabulary cross-entropy on those two tokens.
+- `letters`: the same input; the loss is the cross-entropy over the four logits of A-D at the answer position, mean over the rows of the effective batch (`letter_loss`, which the mask learner also uses). The log also reports, untrained, the full-vocabulary loss on the letter and on `<|im_end|>`.
+- `answer-text`: the cloze prompt (`prompts.cloze_prompt`: no chat template, no options, no letters) followed by the gold option's text, tokenized exactly as cloze evaluation does (`evaluate_model.cloze_tokens`), with no terminator. The loss is the full-vocabulary cross-entropy on the answer tokens, mean over the labeled tokens of the effective batch. The answer is 5.1 tokens on average (median 4, max 93).
+- `letter-explanation`: the multiple-choice prompt, the gold letter, then `"\n"` + MedMCQA's explanation and `<|im_end|>`. Each row's loss is 0.5 x the full-vocabulary cross-entropy on the letter + 0.5 x the mean over the tokens after it; the batch loss is the mean over rows. An item without explanation gets the `completion` example, and with it exactly the `completion` loss. An explanation longer than `--max-explanation-tokens` (default 256) is cut there and the example has no `<|im_end|>`. Explanations are the `exp` column of the cached source dataset (`openlifescienceai/medmcqa`), with whitespace runs collapsed, joined to our items by id at training time. 116,976 of the 134,580 training items (86.9%) have one; with the leading newline it is 129.5 tokens on average (median 90, 90th percentile 272, max 5,343), and 13,099 are cut.
+
+A long question loses tokens from its start until the example fits in `--max-length`; no item in `medmcqa_train` needs it at 1024. `run_config.json` records the objective and, per objective, the answer-token or explanation statistics. Training keeps fp32 master weights with bf16 autocast, and the gradient norm is clipped at 1.0 (the Hugging Face Trainer default) in every run.
 
 By default it trains every parameter with AdamW on a cosine schedule with warmup. Two options give the setting of Panigrahi et al. (2023): `--optimizer sgd` is plain SGD with no momentum, a constant learning rate and no warmup; `--trainable blocks` freezes everything outside the transformer blocks, which in Qwen3 is the tied input embedding / LM head matrix and the final norm, leaving 1,409,408,000 trainable parameters. With weight decay above 0, biases and every norm weight are left out of the decay. `--max-steps` sets the run length in optimizer steps. `--save-steps 10,20,40` saves a bf16 snapshot of the weights plus the tokenizer to `<out>/steps/step-<n>/` after each listed optimizer step; the copy is cast tensor by tensor on the CPU, so the fp32 weights being trained do not change, and a run with snapshots trains exactly as one without.
 
@@ -21,16 +28,17 @@ An SGD run with batch 8 trains at about 6.2 steps per second alone on one A100 (
 
 - Knowledge probe: the snapshots are scored along the fine-tune.
 - Evaluation: the training prompt is `prompts.mc_prompt`, so changing the prompt means retraining.
-- Grafting ranks entries of `fp32/` minus the base weights; the mask learner uses `completion_loss` as its task loss.
+- Grafting ranks entries of `fp32/` minus the base weights; the mask learner uses `completion_loss` or `letter_loss` as its task loss.
 
 ## 代码
 
-- code/finetune.py: build_example, collate_left_padded, completion_loss, freeze_outside_blocks, decay_groups, make_trainer_class, save_bf16_snapshot, make_snapshot_callback, training_arguments, main
+- code/finetune.py: fit_prompt, build_example, build_answer_text_example, build_letter_explanation_example, clean_explanation, load_explanations, build_examples, collate_left_padded, completion_loss, letter_loss, labeled_logits, answer_text_loss, letter_explanation_loss, objective_loss, make_objective_trainer_class, make_completion_trainer_class, freeze_outside_blocks, decay_groups, make_trainer_class, save_bf16_snapshot, make_snapshot_callback, training_arguments, main
 
 ## 测试
 
 - tests/test_finetune.py
+- tests/test_learn_graft_mask.py: test_letters_loss_is_cross_entropy_over_the_four_letter_logits_only
 
 ## 未定
 
-- Whether to train on the letter alone. The base model gives `<|im_end|>` after the letter a log-probability of about -45, so the first ~20 updates mostly teach the model to stop after the letter. That is a format change that the letter-scoring metric does not see, but it is in the weight update.
+- Whether to train on the letter alone. The base model gives `<|im_end|>` after the letter a log-probability of about -45, so the first ~20 updates of `completion` mostly teach the model to stop after the letter. That is a format change that the letter-scoring metric does not see, but it is in the weight update; `letters` leaves it out.
