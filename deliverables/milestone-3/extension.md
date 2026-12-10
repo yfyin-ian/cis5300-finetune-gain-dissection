@@ -15,13 +15,15 @@ Test accuracy (%), with the paired 95% bootstrap interval of the difference.
 | MedQA | Probe | 38.4 | 43.1 | +4.7 [1.8, 7.8] |
 | Non-medical MMLU | Probe | 49.0 | 52.8 | +3.8 [3.0, 4.6] |
 
-## Files
+## Code
+
+The code is in the project repository, https://github.com/yfyin-ian/cis5300-finetune-gain-dissection, under `code/`:
 
 - `probe_knowledge.py`: the extension. Three subcommands: `extract`, `cv`, `transfer`.
 - `evaluate_model.py`, `prompts.py`, `score.py`: model loading, the prompt texts and the scoring functions it imports. `evaluate_model.py` also has a new `--format verify`, a yes/no prompt per option that we tried as a second measure.
 - `finetune.py`: the Milestone 2 fine-tune with two new options: `--objective` sets the training target (the ablation below) and `--save-steps` saves snapshots during training.
 
-These are copies of `code/` in the repository (https://github.com/yfyin-ian/cis5300-finetune-gain-dissection); they import each other, so keep them together. Run from the repository root after `uv sync` and `uv run python code/prepare_data.py --out data/splits`.
+Run the commands below from the repository root after `uv sync` and `uv run python code/prepare_data.py --out data/splits`.
 
 ## Usage
 
