@@ -1,0 +1,69 @@
+\documentclass[10pt]{article}
+\usepackage[margin=0.9in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage[authoryear,round]{natbib}
+\usepackage[hidelinks]{hyperref}
+\usepackage{titlesec}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.5em}
+\renewcommand{\arraystretch}{1.1}
+\setlength{\bibsep}{0.2em}
+\titleformat{\section}{\large\bfseries}{\thesection}{0.6em}{}
+\titlespacing*{\section}{0pt}{0.8em}{0.3em}
+\hypersetup{pdftitle={Dissecting LLM's performance gain by analyzing fine-tuning weight update: Milestone 3}}
+
+\newcommand{\paratitle}[1]{\textbf{#1}\quad}
+
+\begin{document}
+\begin{center}
+  {\Large\bfseries Dissecting LLM's performance gain by analyzing fine-tuning weight update\par}
+  \vspace{0.5em}
+  {\normalsize CIS 5300 --- Milestone 3: Extension --- A Linear Probe as the Knowledge Score}
+\end{center}
+
+\paratitle{Why.} Fine-tuning Qwen3-1.7B on MedMCQA raises multiple-choice (MC) accuracy by 19.9 points, and we want to know how much of that is medical knowledge and how much is answer format. In Milestone 2 our knowledge score was cloze accuracy, which is near chance on the base model (32.9\%) and does not move (+0.3), so it cannot measure a knowledge gain. This extension replaces it.
+
+\paratitle{Method.} The model reads the question and \emph{one} candidate answer as plain text, with no option list and no letters. We take the hidden state $h_{\ell}(q, o_j)$ at the last token in layer $\ell$ and fit a linear probe \citep{alain2017probes,azaria2023internal} that picks the gold answer among the item's four candidates:
+\[
+  p(j \mid q) = \frac{\exp\big(w^\top \tilde h_{\ell}(q, o_j)\big)}{\sum_{k=1}^{4} \exp\big(w^\top \tilde h_{\ell}(q, o_k)\big)},
+  \qquad \tilde h_{\ell}(q, o_j) = \text{standardize}\Big(h_{\ell}(q, o_j) - \tfrac14 \textstyle\sum_{k} h_{\ell}(q, o_k)\Big),
+\]
+trained with cross-entropy plus an L2 penalty. The probe score of a model is the accuracy of its own probe, so no output format is involved on the model's side, and the difference between the fine-tuned and base models is the knowledge gain. The layer and the penalty are chosen on held-out dev items; test splits are scored once by a probe fitted on the matching dev split. The input text was chosen on the base model alone.
+
+\begin{center}
+\small
+\begin{tabular}{@{}llccc@{}}
+\toprule
+Test set & Measure & Base & Fine-tuned & Difference [95\% CI] \\
+\midrule
+MedMCQA & MC (Milestone 2) & 46.1 & 66.0 & $+19.9$ [19.0, 20.8] \\
+ & Cloze (Milestone 2) & 32.9 & 33.1 & $+0.3$ [$-0.4$, 0.9] \\
+ & \textbf{Probe} & 40.6 & 54.2 & $\mathbf{+13.6}$ [12.8, 14.5] \\
+ & Probe, question removed & 30.9 & 31.6 & $+0.7$ [0.0, 1.3] \\
+MedQA & Probe & 38.4 & 43.1 & $+4.7$ [1.8, 7.8] \\
+Non-medical MMLU & Probe & 49.0 & 52.8 & $+3.8$ [3.0, 4.6] \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paratitle{Results.} Accuracy in percent; differences use the paired bootstrap of Milestone 2. The probe gains 13.6 points on MedMCQA where cloze, on the same text, gains nothing. About 4 of those points are not medical knowledge, since the probe gains 3.8 on non-medical MMLU. On MedQA it gains 4.7, about the same as on non-medical questions. The remaining 10 or so points therefore appear only on MedMCQA's own questions: the fine-tune learned that exam's material, and it does not carry over to USMLE questions.
+
+\paratitle{Is the probe measuring knowledge?} (i) With the question removed it gains 0.7 points, so the gain depends on reading the question. (ii) On base models of three sizes (Qwen3-0.6B, 1.7B, 4B) it scores 34.4, 42.0 and 52.8 on MedMCQA dev, a wider spread than cloze (29.2, 33.5, 38.9). (iii) A probe fitted on only 1{,}301 MedMCQA items still gains 12.7--14.4, so the smaller gains on the two other sets do not come from their small dev splits.
+
+\paratitle{During fine-tuning.} We reran the fine-tune, which reproduced the Milestone 2 weights exactly, and scored nine snapshots on MedMCQA dev. In the first 20 of 2{,}103 steps the probability on the letters A--D rises from 0.84 to 1.00 while the probe stays at 42.0--42.2: the format is learned first and adds no knowledge. From then on the probe rises together with MC accuracy until the last step (step 160: 45.3 and 53.2; step 1{,}000: 53.0 and 61.6; final: 55.1 and 66.1).
+
+\paratitle{Limits and next steps.} The probe sees one option at a time, so questions that need the whole list (``all of the following except'', ``all of the above'') are not well posed for it, and its gain is a lower bound on the knowledge gain. For the final report we will score grafts with the probe, which gives the knowledge recovery that cloze could not. We also correct a Milestone 2 comparison: refitting in the setting of \citet{panigrahi2023localization} (SGD, embedding frozen, learned mask) does not make the update sparse either; their 0.01\% graft recovers about a sixth of the gain on dev.
+
+\paratitle{Code and slides.} \texttt{probe\_knowledge.py}, described in \texttt{extension.md}. Draft slides: \url{https://docs.google.com/presentation/d/1pR08JIqrIqQ6muq_6r9ElgjaP56cC1irzY7dvu--Fhw/edit}
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+\end{document}
