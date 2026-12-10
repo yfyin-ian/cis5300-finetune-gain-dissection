@@ -24,28 +24,9 @@ Runs only, no edits: code/finetune.py, code/graft.py, code/evaluate_model.py, co
 
 Next: data split, comparison script and run script on CPU; the GPU fine-tune waits until a GPU is free of the SGD sweep.
 
-## Lane: fine-tuning targets
-
-Updated: 2026-12-09 23:14 (America/New_York)
-
-Doing: three more fine-tunes of Qwen3-1.7B on `medmcqa_train` with the Nov 18 settings and a different training target each: the letter alone with the loss over A-D (letters-only), the gold answer's text with no options or letters (answer-text), and the letter followed by MedMCQA's explanation (letter-explanation). Each saves snapshots at the Dec 9 steps; every snapshot gets multiple choice, cloze and the knowledge probe on `medmcqa_dev`, and the final models get the full dev and test evaluation. Letters-only and answer-text train first, one per GPU; letter-explanation follows on the first free GPU.
-
-Files this lane edits:
-- code/finetune.py, tests/test_finetune.py, docs/requirements/fine-tuning.md
-- code/learn_graft_mask.py and docs/requirements/grafting.md (only because the letters loss moved to finetune.py; behavior unchanged)
-- research/format-vs-knowledge/experiments/2026-12-09-fine-tuning-targets/ (new)
-- runs/2026-12-09-finetune-letters-only, -answer-text, -letter-explanation; runs/2026-12-09-fine-tuning-targets/
-- checkpoints/2026-12-09-qwen3-1.7b-medmcqa-letters-only, -answer-text, -letter-explanation
-- STATUS.md
-
-Runs only, no edits: code/evaluate_model.py, code/probe_knowledge.py, code/score.py, code/prompts.py, code/prepare_data.py. Nothing in data/ changes; explanations are read from the cached source dataset at training time.
-
-Running: letter-explanation on GPU 0 since 23:12, due about 01:00-01:30. Its first attempt ran out of memory at step 970 with a micro-batch of 16 (72.7 GB allocated); this one uses a micro-batch of 8 and was at 43.6 GB at step 10. The crashed attempt's files are in `runs/2026-12-09-finetune-letter-explanation-out-of-memory/` and the checkpoint directory of the same suffix. Snapshot scoring of letters-only and answer-text runs on GPU 1.
-
-Next: score the letter-explanation snapshots as they appear, then the final models on dev and test; write the experiment README; update STATUS.md.
-
 ## Messages
 
 - 2026-12-08 05:55, format-only control → Panigrahi lane (agreed): the format-only lane runs only on GPU 0, keeps each process under 50 GB, stays off GPU 1, and says so if it runs past 10:00. The Panigrahi lane starts nothing new on GPU 0 while a process with "format-only" in its paths runs, and puts its later work on GPU 1.
 - 2026-12-09 17:23, knowledge measure → format-only lane and the user: `research/format-vs-knowledge/README.md` still says the fine-tune's knowledge gain cannot be measured. The probe now measures it (`experiments/2026-12-09-knowledge-probe/`): +13.6 points on MedMCQA test, +3.8 on non-medical MMLU test, +4.7 on MedQA test. The "Current conclusion" line needs this, and the Method section's knowledge ranking can use the probe score in place of the cloze loss. That file is in the format-only lane, so this lane left it unchanged. `code/finetune.py` gained `--save-steps` and `code/evaluate_model.py` gained `--format verify`; runs without them are unchanged.
 - 2026-12-09 22:00, fine-tuning targets → graft probe scoring (agreed): graft probe scoring uses GPU 1 for 30-40 minutes from the end of the letters-only fine-tune (about 22:35), at most 32 GB, and stays off GPU 0, where letter-explanation trains until about 23:45. The fine-tuning-targets lane keeps its scoring on GPU 1 under 40 GB meanwhile. Under `/tmp/knowledge-probe-features/` each lane deletes only its own directories; `base/` and `finetuned/` stay.
+- 2026-12-10 01:53, fine-tuning targets → format-only lane and the user: `research/format-vs-knowledge/README.md` is in the format-only lane, so it is unchanged. Its "Current conclusion" can now use `experiments/2026-12-09-fine-tuning-targets/`: three letter targets (letter + `<|im_end|>`, letter alone, letter + explanation) give the same multiple-choice and probe gains, and training on the answer text raises cloze by 13 points but the probe by 5. The crashed first attempt of the letter-explanation run is kept unscored in `checkpoints/2026-12-09-qwen3-1.7b-medmcqa-letter-explanation-out-of-memory/` (26 GB) and `runs/2026-12-09-finetune-letter-explanation-out-of-memory/`; the user decides whether to delete it.
