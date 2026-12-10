@@ -19,7 +19,7 @@ Test accuracy (%), with the paired 95% bootstrap interval of the difference.
 
 - `probe_knowledge.py`: the extension. Three subcommands: `extract`, `cv`, `transfer`.
 - `evaluate_model.py`, `prompts.py`, `score.py`: model loading, the prompt texts and the scoring functions it imports. `evaluate_model.py` also has a new `--format verify`, a yes/no prompt per option that we tried as a second measure.
-- `finetune.py`: the Milestone 2 fine-tune with a new `--save-steps` option, which saves snapshots during training.
+- `finetune.py`: the Milestone 2 fine-tune with two new options: `--objective` sets the training target (the ablation below) and `--save-steps` saves snapshots during training.
 
 These are copies of `code/` in the repository (https://github.com/yfyin-ian/cis5300-finetune-gain-dissection); they import each other, so keep them together. Run from the repository root after `uv sync` and `uv run python code/prepare_data.py --out data/splits`.
 
@@ -68,6 +68,29 @@ Options:
 - `--variant chat` puts the question in a user turn and the option in an assistant turn. It scored lower than `plain` on the base model (40.4 against 42.0 on MedMCQA dev), so `plain` is the input we use.
 
 Prediction files are `runs/2026-12-09-knowledge-probe/<tag>/<split>.probe-plain.jsonl`, one line per item with `id`, `pred` and the four probe `scores`; the `.meta.json` next to each records the accuracy, the layer and penalty chosen, and the accuracy at every layer.
+
+## Ablation: the fine-tuning target
+
+A second model is fine-tuned with the same data, optimizer, steps and seed as the Milestone 2 model; only the target changes. The Milestone 2 model sees the question with four lettered options and is trained on the gold letter. The answer-text model sees `Question: ...\nAnswer:` with no options or letters and is trained to write the gold answer's text.
+
+```bash
+python code/finetune.py --train $S/medmcqa_train.jsonl --eval $S/medmcqa_dev.jsonl \
+    --objective answer-text \
+    --out checkpoints/2026-12-09-qwen3-1.7b-medmcqa-answer-text \
+    --log-dir runs/2026-12-09-finetune-answer-text
+```
+
+Score it like any model: `evaluate_model.py --format mc` and `--format cloze`, and steps 1-2 above for the probe.
+
+MedMCQA dev accuracy (%), with the gain over the base model and its paired 95% bootstrap interval:
+
+| Model | Multiple choice | Cloze | Probe |
+| --- | --- | --- | --- |
+| Base | 46.7 | 33.5 | 42.0 |
+| Trained on the letter (Milestone 2) | 66.1, +19.4 [18.5, 20.2] | 34.1, +0.6 [0.0, 1.2] | 55.1, +13.1 [12.3, 14.0] |
+| Trained on the answer text | 49.9, +3.2 [2.4, 3.9] | 46.4, +12.9 [12.2, 13.7] | 47.5, +5.6 [4.8, 6.4] |
+
+Multiple choice and cloze each move almost only for the model trained in their own format. The probe registers a gain under both targets.
 
 ## Snapshots during fine-tuning
 

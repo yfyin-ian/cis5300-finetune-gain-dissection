@@ -56,13 +56,30 @@ Non-medical MMLU & Probe & 49.0 & 52.8 & $+3.8$ [3.0, 4.6] \\
 
 \paratitle{Results.} Accuracy in percent; differences use the paired bootstrap of Milestone 2. The probe gains 13.6 points on MedMCQA where cloze, on the same text, gains nothing. About 4 of those points are not medical knowledge, since the probe gains 3.8 on non-medical MMLU. On MedQA it gains 4.7, about the same as on non-medical questions. The remaining 10 or so points therefore appear only on MedMCQA's own questions: the fine-tune learned that exam's material, and it does not carry over to USMLE questions.
 
+\paratitle{Ablation: the fine-tuning target.} To see whether each score follows knowledge or the format the model was trained to write, we fine-tuned a second model with the same data, optimizer, steps and seed, changing only the target. The Milestone 2 model sees the question with its four lettered options and is trained on the gold letter. The \emph{answer-text} model sees the plain-text question with no options or letters, exactly the cloze prompt, and is trained to write the gold answer's text.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+MedMCQA dev & MC & Cloze & Probe \\
+\midrule
+Base & 46.7 & 33.5 & 42.0 \\
+Trained on the letter (Milestone 2) & 66.1 \;($+19.4$) & 34.1 \;($+0.6$) & 55.1 \;($+13.1$) \\
+Trained on the answer text & 49.9 \;($+3.2$) & 46.4 \;($+12.9$) & 47.5 \;($+5.6$) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Accuracy in percent, with the gain over the base model in parentheses; the paired 95\% intervals are within $\pm 0.9$ of each gain. The two output-based scores each move almost only for the model trained in their own format: MC gains 19.4 against 3.2, and cloze gains 0.6 against 12.9. Cloze is therefore as tied to a format as MC is. It rewards a model for having been trained to write answer text, which is why it showed nothing in Milestone 2. The probe is the only one of the three that registers a gain under both targets (13.1 and 5.6), so it is the score we can compare across models trained in different ways. It also says that the letter target taught more than the answer-text target, which cloze alone would have ranked the other way round.
+
 \paratitle{Is the probe measuring knowledge?} (i) With the question removed it gains 0.7 points, so the gain depends on reading the question. (ii) On base models of three sizes (Qwen3-0.6B, 1.7B, 4B) it scores 34.4, 42.0 and 52.8 on MedMCQA dev, a wider spread than cloze (29.2, 33.5, 38.9). (iii) A probe fitted on only 1{,}301 MedMCQA items still gains 12.7--14.4, so the smaller gains on the two other sets do not come from their small dev splits.
 
 \paratitle{During fine-tuning.} We reran the fine-tune, which reproduced the Milestone 2 weights exactly, and scored nine snapshots on MedMCQA dev. In the first 20 of 2{,}103 steps the probability on the letters A--D rises from 0.84 to 1.00 while the probe stays at 42.0--42.2: the format is learned first and adds no knowledge. From then on the probe rises together with MC accuracy until the last step (step 160: 45.3 and 53.2; step 1{,}000: 53.0 and 61.6; final: 55.1 and 66.1).
 
-\paratitle{Limits and next steps.} The probe sees one option at a time, so questions that need the whole list (``all of the following except'', ``all of the above'') are not well posed for it, and its gain is a lower bound on the knowledge gain. For the final report we will score grafts with the probe, which gives the knowledge recovery that cloze could not. We also correct a Milestone 2 comparison: refitting in the setting of \citet{panigrahi2023localization} (SGD, embedding frozen, learned mask) does not make the update sparse either; their 0.01\% graft recovers about a sixth of the gain on dev.
+\paratitle{Limits.} The probe sees one option at a time, so questions that need the whole list (``all of the following except'', ``all of the above'') are not well posed for it, and its gain is a lower bound on the knowledge gain.
 
-\paratitle{Code and slides.} \texttt{probe\_knowledge.py}, described in \texttt{extension.md}. Draft slides: \url{https://docs.google.com/presentation/d/1pR08JIqrIqQ6muq_6r9ElgjaP56cC1irzY7dvu--Fhw/edit}
+\paratitle{Code and slides.} \texttt{probe\_knowledge.py} and \texttt{finetune.py}, described in \texttt{extension.md}. Draft slides: \url{https://docs.google.com/presentation/d/1pR08JIqrIqQ6muq_6r9ElgjaP56cC1irzY7dvu--Fhw/edit}
 
 \bibliographystyle{plainnat}
 \bibliography{references}
