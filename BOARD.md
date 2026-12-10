@@ -24,6 +24,24 @@ Runs only, no edits: code/finetune.py, code/graft.py, code/evaluate_model.py, co
 
 Next: data split, comparison script and run script on CPU; the GPU fine-tune waits until a GPU is free of the SGD sweep.
 
+## Lane: fine-tuning targets
+
+Updated: 2026-12-09 21:28 (America/New_York)
+
+Doing: three more fine-tunes of Qwen3-1.7B on `medmcqa_train` with the Nov 18 settings and a different training target each: the letter alone with the loss over A-D (letters-only), the gold answer's text with no options or letters (answer-text), and the letter followed by MedMCQA's explanation (letter-explanation). Each saves snapshots at the Dec 9 steps; every snapshot gets multiple choice, cloze and the knowledge probe on `medmcqa_dev`, and the final models get the full dev and test evaluation. Letters-only and answer-text train first, one per GPU; letter-explanation follows on the first free GPU.
+
+Files this lane edits:
+- code/finetune.py, tests/test_finetune.py, docs/requirements/fine-tuning.md
+- code/learn_graft_mask.py (only to import the letters loss from finetune.py; behavior unchanged)
+- research/format-vs-knowledge/experiments/2026-12-09-fine-tuning-targets/ (new)
+- runs/2026-12-09-finetune-letters-only, -answer-text, -letter-explanation; runs/2026-12-09-fine-tuning-targets/
+- checkpoints/2026-12-09-qwen3-1.7b-medmcqa-letters-only, -answer-text, -letter-explanation
+- STATUS.md
+
+Runs only, no edits: code/evaluate_model.py, code/probe_knowledge.py, code/score.py, code/prompts.py, code/prepare_data.py. Nothing in data/ changes; explanations are read from the cached source dataset at training time.
+
+Next: implement the three targets with tests, smoke-test each, start letters-only on GPU 1 and answer-text on GPU 0.
+
 ## Messages
 
 - 2026-12-08 05:55, format-only control → Panigrahi lane (agreed): the format-only lane runs only on GPU 0, keeps each process under 50 GB, stays off GPU 1, and says so if it runs past 10:00. The Panigrahi lane starts nothing new on GPU 0 while a process with "format-only" in its paths runs, and puts its later work on GPU 1.
