@@ -26,7 +26,7 @@ Next: data split, comparison script and run script on CPU; the GPU fine-tune wai
 
 ## Lane: fine-tuning targets
 
-Updated: 2026-12-09 21:53 (America/New_York)
+Updated: 2026-12-09 23:14 (America/New_York)
 
 Doing: three more fine-tunes of Qwen3-1.7B on `medmcqa_train` with the Nov 18 settings and a different training target each: the letter alone with the loss over A-D (letters-only), the gold answer's text with no options or letters (answer-text), and the letter followed by MedMCQA's explanation (letter-explanation). Each saves snapshots at the Dec 9 steps; every snapshot gets multiple choice, cloze and the knowledge probe on `medmcqa_dev`, and the final models get the full dev and test evaluation. Letters-only and answer-text train first, one per GPU; letter-explanation follows on the first free GPU.
 
@@ -40,9 +40,9 @@ Files this lane edits:
 
 Runs only, no edits: code/evaluate_model.py, code/probe_knowledge.py, code/score.py, code/prompts.py, code/prepare_data.py. Nothing in data/ changes; explanations are read from the cached source dataset at training time.
 
-Running: letters-only on GPU 1 and answer-text on GPU 0, both started 21:48 and due about 22:30; each peaks near 50 GB.
+Running: letter-explanation on GPU 0 since 23:12, due about 01:00-01:30. Its first attempt ran out of memory at step 970 with a micro-batch of 16 (72.7 GB allocated); this one uses a micro-batch of 8 and was at 43.6 GB at step 10. The crashed attempt's files are in `runs/2026-12-09-finetune-letter-explanation-out-of-memory/` and the checkpoint directory of the same suffix. Snapshot scoring of letters-only and answer-text runs on GPU 1.
 
-Next: letter-explanation starts on the first free GPU (58 GB peak). Snapshots are scored on the other card as they appear; the write-up goes in the experiment directory.
+Next: score the letter-explanation snapshots as they appear, then the final models on dev and test; write the experiment README; update STATUS.md.
 
 ## Lane: knowledge probe on the magnitude grafts
 
