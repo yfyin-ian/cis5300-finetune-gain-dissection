@@ -51,6 +51,34 @@ def test_input_is_eval_prompt_then_letter_and_im_end(tokenizer):
     assert text.endswith("</think>\n\nB<|im_end|>")
 
 
+def test_cloze_example_matches_the_evaluator_and_labels_only_the_gold_answer(tokenizer):
+    from evaluate_model import cloze_tokens
+
+    item = dict(ITEM, options=["Wrist joint", "  Radio-ulnar joints ", "Elbowjoint", "Midcarpaljont"])
+    example = finetune.build_example(tokenizer, item, max_length=1024, training_format="cloze")
+    prompt = prompts.cloze_prompt(item)
+    continuation = prompts.cloze_continuations(item)[item["answer"]]
+    prompt_ids, answer_ids, _ = cloze_tokens(tokenizer, prompt, continuation)
+    assert tokenizer.decode(example["input_ids"]) == f"Question: {item['question']}\nAnswer: Radio-ulnar joints"
+    assert len(answer_ids) > 1
+    assert example["input_ids"] == prompt_ids + answer_ids
+    assert example["labels"] == [-100] * len(prompt_ids) + answer_ids
+    assert not example["truncated"]
+
+
+def test_cloze_truncation_keeps_the_full_answer(tokenizer):
+    from evaluate_model import cloze_tokens
+
+    item = dict(ITEM, question="filler " * 400 + ITEM["question"])
+    example = finetune.build_example(tokenizer, item, max_length=64, training_format="cloze")
+    _, answer_ids, _ = cloze_tokens(tokenizer, prompts.cloze_prompt(item), " Radio-ulnar joints")
+    text = tokenizer.decode(example["input_ids"])
+    assert example["truncated"] and len(example["input_ids"]) <= 64
+    assert text.startswith("Question: ")
+    assert text.endswith(ITEM["question"] + "\nAnswer: Radio-ulnar joints")
+    assert example["labels"] == [-100] * (len(example["input_ids"]) - len(answer_ids)) + answer_ids
+
+
 def test_letters_are_single_tokens_32_to_35(tokenizer):
     ids = [finetune.completion_ids(tokenizer, dict(ITEM, answer=a))[0] for a in range(4)]
     assert ids == [32, 33, 34, 35]
@@ -93,6 +121,69 @@ def tiny_qwen3():
     )
     torch.manual_seed(0)
     return transformers.Qwen3ForCausalLM(config).float()
+
+
+def test_cloze_loss_and_accumulated_gradient_match_full_causal_cross_entropy():
+    import torch
+
+    model = tiny_qwen3()
+    examples = [
+        {"input_ids": [2, 3, 4], "labels": [-100, -100, 4]},
+        {"input_ids": [5, 6, 7, 8, 9, 10], "labels": [-100, -100, -100, 8, 9, 10]},
+    ]
+    batch = finetune.collate_left_padded(examples, pad_id=0)
+    full_logits = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"],
+                        position_ids=batch["position_ids"], use_cache=False).logits
+    expected = torch.nn.functional.cross_entropy(full_logits[:, :-1].flatten(0, 1),
+                                                 batch["labels"][:, 1:].flatten())
+    loss, _, loss_sum, token_count = finetune.cloze_completion_loss(model, batch)
+    assert int(token_count) == 4
+    assert not loss_sum.requires_grad
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(loss_sum, expected.detach() * 4)
+
+    expected.backward()
+    expected_gradients = {name: p.grad.clone() for name, p in model.named_parameters()}
+    model.zero_grad(set_to_none=True)
+    accumulated = 0.0
+    for example in examples:
+        micro_batch = finetune.collate_left_padded([example], pad_id=0)
+        part, _, _, _ = finetune.cloze_completion_loss(model, micro_batch, num_items_in_batch=4)
+        accumulated += float(part.detach())
+        part.backward()
+    assert accumulated == pytest.approx(float(expected.detach()))
+    for name, p in model.named_parameters():
+        torch.testing.assert_close(p.grad, expected_gradients[name], atol=1e-6, rtol=1e-5, msg=name)
+
+
+def test_cloze_trainer_uses_the_effective_batch_token_count(tmp_path):
+    import torch
+
+    examples = [
+        {"input_ids": [2, 3, 4], "labels": [-100, -100, 4]},
+        {"input_ids": [5, 6, 7, 8, 9, 10], "labels": [-100, -100, -100, 8, 9, 10]},
+    ]
+
+    def train(micro_batch):
+        model = tiny_qwen3()
+        args = finetune.parse_args([
+            "--train", "t", "--eval", "e", "--out", "o", "--training-format", "cloze",
+            "--optimizer", "sgd", "--lr", "0.1", "--batch-size", "2",
+            "--micro-batch", str(micro_batch), "--max-steps", "1",
+        ])
+        ta = finetune.training_arguments(args, tmp_path / str(micro_batch), 1, bf16=False, use_cpu=True,
+                                         eval_strategy="no", dataloader_num_workers=0, max_grad_norm=0.0)
+        trainer = finetune.make_trainer_class(training_format=args.training_format)(
+            model=model, args=ta, train_dataset=examples,
+            data_collator=lambda batch: finetune.collate_left_padded(batch, pad_id=0),
+        )
+        trainer.train()
+        assert any("answer_loss" in log for log in trainer.state.log_history)
+        return model
+
+    full_batch, accumulated = train(micro_batch=2), train(micro_batch=1)
+    for name, p in accumulated.named_parameters():
+        torch.testing.assert_close(p, full_batch.get_parameter(name), atol=1e-6, rtol=1e-5, msg=name)
 
 
 def test_blocks_only_freezes_the_tied_embedding_and_final_norm():

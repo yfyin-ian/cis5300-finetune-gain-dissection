@@ -17,6 +17,9 @@ three positions (logits_to_keep=3) instead of the whole sequence; with a
 Left padding does not change the result: position ids are counted from the
 first real token, and padded positions are masked out of attention.
 
+With --training-format cloze, use the plain-text prompt and answer tokenization
+of cloze evaluation. The only supervised tokens are the correct answer text.
+
 Training keeps fp32 master weights and runs the forward/backward in bf16
 autocast. The Hugging Face Trainer clips the gradient norm at 1.0 (its
 max_grad_norm default) in every run.
@@ -93,15 +96,30 @@ def prompt_ids(tokenizer, item: dict) -> list[int]:
     return tokenizer.encode(prompts.mc_prompt(tokenizer, item), add_special_tokens=False)
 
 
-def build_example(tokenizer, item: dict, max_length: int) -> dict:
+def example_tokens(tokenizer, item: dict, training_format: str) -> tuple[list[int], list[int]]:
+    """Tokenize the prompt and target for the selected training format."""
+    if training_format == "mc":
+        target = completion_ids(tokenizer, item)
+        return prompt_ids(tokenizer, item), target
+    if training_format == "cloze":
+        from evaluate_model import cloze_tokens
+
+        continuation = prompts.cloze_continuations(item)[item["answer"]]
+        ids, target, _ = cloze_tokens(tokenizer, prompts.cloze_prompt(item), continuation)
+        if not continuation.strip() or not target:
+            raise ValueError(f"{item['id']}: empty cloze answer")
+        return ids, target
+    raise ValueError(f"unknown training format: {training_format}")
+
+
+def build_example(tokenizer, item: dict, max_length: int, training_format: str = "mc") -> dict:
     """One training example: input ids, labels and whether it was truncated.
 
     If prompt + completion is longer than max_length, tokens are dropped from
     the start of the question (never from the instruction, the options or the
     completion) until it fits.
     """
-    target = completion_ids(tokenizer, item)
-    ids = prompt_ids(tokenizer, item)
+    ids, target = example_tokens(tokenizer, item, training_format)
     truncated = False
     if len(ids) + len(target) > max_length:
         truncated = True
@@ -111,12 +129,12 @@ def build_example(tokenizer, item: dict, max_length: int) -> dict:
         # drop a little more until the whole prompt fits.
         while True:
             short = dict(item, question=tokenizer.decode(question[drop:]))
-            ids = prompt_ids(tokenizer, short)
+            ids, target = example_tokens(tokenizer, short, training_format)
             if len(ids) + len(target) <= max_length:
                 break
             drop += 1
             if drop >= len(question):
-                raise ValueError(f"{item['id']}: options alone exceed max_length={max_length}")
+                raise ValueError(f"{item['id']}: prompt and target exceed max_length={max_length} without the question")
     return {
         "input_ids": ids + target,
         "labels": [IGNORE] * len(ids) + target,
@@ -124,9 +142,9 @@ def build_example(tokenizer, item: dict, max_length: int) -> dict:
     }
 
 
-def build_examples(tokenizer, items: list[dict], max_length: int) -> tuple[list[dict], dict]:
+def build_examples(tokenizer, items: list[dict], max_length: int, training_format: str = "mc") -> tuple[list[dict], dict]:
     """Build examples for a list of items and return length statistics."""
-    examples = [build_example(tokenizer, item, max_length) for item in items]
+    examples = [build_example(tokenizer, item, max_length, training_format) for item in items]
     lengths = sorted(len(e["input_ids"]) for e in examples)
     n = len(lengths)
     stats = {
@@ -231,17 +249,43 @@ def completion_loss(model, batch: dict, num_items_in_batch=None):
     return loss, outputs, per_token.detach(), letter_correct
 
 
-def make_trainer_class():
+def cloze_completion_loss(model, batch: dict, num_items_in_batch=None):
+    """Causal LM loss over answer tokens only, normalized over the accumulated batch."""
+    import torch.nn.functional as F
+
+    shifted_targets = batch["labels"][:, 1:]
+    answer_mask = shifted_targets.ne(IGNORE)
+    max_answer_tokens = int(answer_mask.sum(dim=-1).max())
+    outputs = model(
+        input_ids=batch["input_ids"],
+        attention_mask=batch["attention_mask"],
+        position_ids=batch["position_ids"],
+        logits_to_keep=max_answer_tokens + 1,
+        use_cache=False,
+    )
+    # Only the last logit in each row predicts beyond the supplied answer.
+    # Select supervised positions before converting logits to float32.
+    keep = answer_mask[:, -max_answer_tokens:]
+    logits = outputs.logits[:, :-1][keep].float()
+    targets = shifted_targets[:, -max_answer_tokens:][keep]
+    loss_sum = F.cross_entropy(logits, targets, reduction="sum")
+    target_count = answer_mask.sum()
+    denominator = target_count if num_items_in_batch is None else num_items_in_batch
+    return loss_sum / denominator, outputs, loss_sum.detach(), target_count
+
+
+def make_trainer_class(training_format: str = "mc"):
     import torch
     from transformers import Trainer
 
     class CompletionTrainer(Trainer):
         """HF Trainer with a completion-only loss and extra log fields.
 
-        Every train log line also reports, over the steps since the last line,
+        In MC mode every train log line also reports, over the steps since the last line,
         the loss on the letter alone, the loss on <|im_end|> alone and the
-        letter accuracy; eval lines report the same for the eval set. Train
-        lines also carry elapsed time, throughput, ETA and peak GPU memory.
+        letter accuracy. Cloze mode reports the mean answer-token loss. Eval
+        lines report the same for the eval set. Train lines also carry elapsed
+        time, throughput, ETA and peak GPU memory.
         """
 
         def __init__(self, *args, **kwargs):
@@ -252,10 +296,13 @@ def make_trainer_class():
         def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
             if self._t0 is None and model.training:
                 self._t0 = time.time()
-            loss, outputs, per_token, correct = completion_loss(model, inputs, num_items_in_batch)
-            # Running sums: letter loss, <|im_end|> loss, letter correct, rows.
-            row = torch.stack([per_token[:, 0].sum(), per_token[:, 1].sum(), correct.sum().float(),
-                               torch.tensor(float(len(correct)), device=correct.device)])
+            if training_format == "cloze":
+                loss, outputs, loss_sum, target_count = cloze_completion_loss(model, inputs, num_items_in_batch)
+                row = torch.stack([loss_sum, target_count.float()])
+            else:
+                loss, outputs, per_token, correct = completion_loss(model, inputs, num_items_in_batch)
+                row = torch.stack([per_token[:, 0].sum(), per_token[:, 1].sum(), correct.sum().float(),
+                                   torch.tensor(float(len(correct)), device=correct.device)])
             key = model.training
             self._sums[key] = row if self._sums[key] is None else self._sums[key] + row
             return (loss, outputs) if return_outputs else loss
@@ -264,6 +311,9 @@ def make_trainer_class():
             sums, self._sums[training] = self._sums[training], None
             if sums is None:
                 return {}
+            if training_format == "cloze":
+                answer_loss, tokens = sums.tolist()
+                return {f"{prefix}answer_loss": round(answer_loss / tokens, 4)}
             letter, im_end, correct, rows = sums.tolist()
             return {f"{prefix}letter_loss": round(letter / rows, 4),
                     f"{prefix}im_end_loss": round(im_end / rows, 4),
@@ -382,6 +432,8 @@ def parse_args(argv=None):
     p.add_argument("--out", required=True, help="directory for the final model (bf16) and tokenizer")
     p.add_argument("--log-dir", default=None, help="directory for trainer_state.json and run config (default: --out)")
     p.add_argument("--model", default=MODEL)
+    p.add_argument("--training-format", choices=["mc", "cloze"], default="mc",
+                   help="mc: predict the correct letter; cloze: predict the correct answer text from the question")
     p.add_argument("--optimizer", choices=["adamw", "sgd"], default="adamw",
                    help="adamw: AdamW with cosine schedule and warmup; sgd: plain SGD, constant lr, no warmup")
     p.add_argument("--trainable", choices=["all", "blocks"], default="all",
@@ -422,8 +474,12 @@ def main(argv=None):
     tokenizer = AutoTokenizer.from_pretrained(args.model)
 
     t0 = time.time()
-    train_examples, train_stats = build_examples(tokenizer, read_jsonl(args.train, args.limit), args.max_length)
-    eval_examples, eval_stats = build_examples(tokenizer, read_jsonl(args.eval, args.eval_items), args.max_length)
+    train_examples, train_stats = build_examples(
+        tokenizer, read_jsonl(args.train, args.limit), args.max_length, args.training_format,
+    )
+    eval_examples, eval_stats = build_examples(
+        tokenizer, read_jsonl(args.eval, args.eval_items), args.max_length, args.training_format,
+    )
     print(f"built examples in {time.time() - t0:.0f}s", flush=True)
     print("train lengths:", json.dumps(train_stats), flush=True)
     print("eval lengths:", json.dumps(eval_stats), flush=True)
@@ -438,7 +494,7 @@ def main(argv=None):
 
     pad_id = tokenizer.pad_token_id
     strip = lambda e: {"input_ids": e["input_ids"], "labels": e["labels"]}  # noqa: E731
-    trainer = make_trainer_class()(
+    trainer = make_trainer_class(args.training_format)(
         model=model,
         args=training_args,
         train_dataset=[strip(e) for e in train_examples],

@@ -2,6 +2,8 @@
 
 ## 现在
 
+`--training-format cloze` uses the existing plain-text cloze prompt and its continuation tokenizer. The model sees the question and an `Answer:` prefix, and the loss covers every token in the correct answer text. `answer_loss` and `eval_answer_loss` are means per supervised token. The default remains `--training-format mc`.
+
 `code/finetune.py` fine-tunes Qwen3-1.7B on `medmcqa_train` in the multiple-choice format. Each example is the evaluation prompt (`prompts.mc_prompt`) followed by the gold letter and `<|im_end|>`; the loss covers only those two tokens. Training keeps fp32 master weights with bf16 autocast, and the gradient norm is clipped at 1.0 (the Hugging Face Trainer default) in every run.
 
 By default it trains every parameter with AdamW on a cosine schedule with warmup. Two options give the setting of Panigrahi et al. (2023): `--optimizer sgd` is plain SGD with no momentum, a constant learning rate and no warmup; `--trainable blocks` freezes everything outside the transformer blocks, which in Qwen3 is the tied input embedding / LM head matrix and the final norm, leaving 1,409,408,000 trainable parameters. With weight decay above 0, biases and every norm weight are left out of the decay. `--max-steps` sets the run length in optimizer steps. `--save-steps 10,20,40` saves a bf16 snapshot of the weights plus the tokenizer to `<out>/steps/step-<n>/` after each listed optimizer step; the copy is cast tensor by tensor on the CPU, so the fp32 weights being trained do not change, and a run with snapshots trains exactly as one without.
@@ -20,7 +22,7 @@ An SGD run with batch 8 trains at about 6.2 steps per second alone on one A100 (
 ## 牵连
 
 - Knowledge probe: the snapshots are scored along the fine-tune.
-- Evaluation: the training prompt is `prompts.mc_prompt`, so changing the prompt means retraining.
+- Evaluation: MC and cloze training use the same respective prompts as evaluation. Cloze training also shares the evaluation tokenizer boundary logic.
 - Grafting ranks entries of `fp32/` minus the base weights; the mask learner uses `completion_loss` as its task loss.
 
 ## 代码
