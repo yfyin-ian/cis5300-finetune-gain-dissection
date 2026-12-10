@@ -19,6 +19,8 @@ The probe for one layer: each item's mean over its four options is subtracted, t
 
 Nested cross-validation: the outer fold of an item is `int(sha256(id)) % 5`. Inside the four training folds, the items with `int(sha256("inner:" + id)) % 5 == 0` (about 20%) are the inner validation set. Every layer is fitted with every lambda in {1e-3, 1e-2, 1e-1, 1, 10} on the rest; the layer and lambda with the best inner accuracy are refitted on all four folds and predict the outer fold. Ties go to the earlier layer, then the larger lambda. The per-layer curve does the same at each fixed layer, choosing only lambda. `transfer` chooses the layer and lambda the same way on an inner 20% of the training split.
 
+`code/probe_grafts.py` caches the same features for magnitude grafts, which exist only in memory. It loads the base and fine-tuned models, computes the update once and builds each budget's graft with `graft.py`'s functions, so a graft here is the model `graft.py` scores at that budget. It writes each graft's features under the tag `graft-<budget>` (budget spelled as given, e.g. `graft-1e-2`), with the budget, eligible set, grafted count and fine-tuned path added to the `.json`; `cv` and `transfer` then run on that tag unchanged. The base model, the fine-tuned fp32 weights and the update stay in CPU memory; the update visits the GPU once to find the thresholds, and the GPU holds only one bf16 graft and the extraction batch at a time.
+
 ## 规则
 
 - The project's probe input is `plain`. It was chosen on the base model alone (nested CV on `medmcqa_dev`: 41.97% for `plain`, 40.44% for `chat`) before any fine-tuned model was scored.
@@ -29,15 +31,17 @@ Nested cross-validation: the outer fold of an item is `int(sha256(id)) % 5`. Ins
 ## 牵连
 
 - Evaluation: the `plain` text is the cloze format's text, built with `prompts.cloze_prompt`, `prompts.cloze_continuations` and `evaluate_model.cloze_tokens`; changing the cloze prompt changes the probe input.
-- Grafting: scoring a grafted model with the probe needs its own feature extraction and probe fit.
+- Grafting: scoring a grafted model with the probe needs its own feature extraction and probe fit; `code/probe_grafts.py` does the extraction.
 
 ## 代码
 
 - code/probe_knowledge.py: option_token_ids, extract, load_features, hash_bucket, prepare, fit_probe, select_and_fit, fit_and_score, best_pair, cross_validate, transfer, write_scores, main
+- code/probe_grafts.py: graft_tag, thresholds_on, extract_graft, main
 
 ## 测试
 
 - tests/test_probe_knowledge.py
+- tests/test_probe_grafts.py
 
 ## 未定
 

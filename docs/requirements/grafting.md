@@ -23,6 +23,10 @@ On one A100, building a graft takes under 2 seconds; scoring it on the three dev
 - At budget 1.0 the graft equals the saved bf16 fine-tuned checkpoint in every entry.
 - Parameters outside the eligible set keep their base values in every graft.
 
+## 牵连
+
+- Knowledge probe: `code/probe_grafts.py` builds grafts with `graft.py`'s functions, so a change to how a graft is built changes the probe features of every graft.
+
 ## 代码
 
 - code/graft.py: weight_delta, eligible_deltas, kth_largest_bits, magnitude_threshold, graft_masks, apply_graft, graft_breakdown, main
