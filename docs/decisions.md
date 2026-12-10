@@ -13,6 +13,7 @@ Decisions the user made. When one is overturned, rewrite it and note the date.
 
 - The untouched base model is evaluated on every dev set before any fine-tuning.
 - Any benchmark we compare against is evaluated on Qwen3-1.7B as well.
+- Grafts are scored for knowledge with the knowledge probe (decided Dec 9, 2026).
 
 ## Data
 

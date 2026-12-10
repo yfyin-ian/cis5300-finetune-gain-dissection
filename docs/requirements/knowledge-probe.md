@@ -19,13 +19,14 @@ The probe for one layer: each item's mean over its four options is subtracted, t
 
 Nested cross-validation: the outer fold of an item is `int(sha256(id)) % 5`. Inside the four training folds, the items with `int(sha256("inner:" + id)) % 5 == 0` (about 20%) are the inner validation set. Every layer is fitted with every lambda in {1e-3, 1e-2, 1e-1, 1, 10} on the rest; the layer and lambda with the best inner accuracy are refitted on all four folds and predict the outer fold. Ties go to the earlier layer, then the larger lambda. The per-layer curve does the same at each fixed layer, choosing only lambda. `transfer` chooses the layer and lambda the same way on an inner 20% of the training split.
 
-`code/probe_grafts.py` caches the same features for magnitude grafts, which exist only in memory. It loads the base and fine-tuned models, computes the update once and builds each budget's graft with `graft.py`'s functions, so a graft here is the model `graft.py` scores at that budget. It writes each graft's features under the tag `graft-<budget>` (budget spelled as given, e.g. `graft-1e-2`), with the budget, eligible set, grafted count and fine-tuned path added to the `.json`; `cv` and `transfer` then run on that tag unchanged. The base model, the fine-tuned fp32 weights and the update stay in CPU memory; the update visits the GPU once to find the thresholds, and the GPU holds only one bf16 graft and the extraction batch at a time.
+`code/probe_grafts.py` caches the same features for magnitude grafts, which exist only in memory. It loads the base and fine-tuned models, computes the update once and builds each budget's graft with `graft.py`'s functions, so a graft here is the model `graft.py` scores at that budget. It writes each graft's features under the tag `graft-<budget>` (budget spelled as given, e.g. `graft-1e-2`), with the budget, eligible set, grafted count and fine-tuned path added to the `.json`; `cv` and `transfer` then run on that tag unchanged. The base model, the fine-tuned fp32 weights and the update stay in CPU memory; the update visits the GPU once to find the thresholds, and the GPU then holds one bf16 graft and the extraction batch at a time. Extracting a graft on `medmcqa_dev` peaked at 23,346 MiB on an A100; building one graft takes 18-47 seconds on the CPU.
 
 ## 规则
 
 - The project's probe input is `plain`. It was chosen on the base model alone (nested CV on `medmcqa_dev`: 41.97% for `plain`, 40.44% for `chat`) before any fine-tuned model was scored.
 - Every model gets its own probe, fitted with the same procedure, the same folds and the same lambda grid; a model's knowledge score is its own probe's accuracy.
 - Test splits are scored only in `transfer` mode, from a dev split. There is no cross-validation inside a test split.
+- A graft's knowledge score is its own probe's accuracy, fitted by the same procedure; its recovery is measured against the base and fine-tuned models' probes. A graft is scored on a test split only at the budget chosen by the grafting rule (`docs/requirements/grafting.md`), by transfer from dev.
 - The lambda grid and the selection procedure are fixed; on the base model the best lambda at the good layers is 0.1 or 1, inside the grid.
 
 ## 牵连
@@ -42,7 +43,3 @@ Nested cross-validation: the outer fold of an item is `int(sha256(id)) % 5`. Ins
 
 - tests/test_probe_knowledge.py
 - tests/test_probe_grafts.py
-
-## 未定
-
-- Whether the probe replaces cloze as the knowledge score for grafts. Each grafted model would need its own feature extraction and probe fit, about 4 minutes per model on `medmcqa_dev`.

@@ -44,23 +44,6 @@ Running: letter-explanation on GPU 0 since 23:12, due about 01:00-01:30. Its fir
 
 Next: score the letter-explanation snapshots as they appear, then the final models on dev and test; write the experiment README; update STATUS.md.
 
-## Lane: knowledge probe on the magnitude grafts
-
-Updated: 2026-12-09 22:00 (America/New_York)
-
-Doing: score the five magnitude grafts of the Nov 18 fine-tune (budgets 1e-5 to 1e-1) with the knowledge probe on `medmcqa_dev`, and the selected budget 1e-1 on `medmcqa_test` by transfer from dev. About 30 minutes on one A100. No GPU job of this lane runs until the fine-tuning targets lane names a GPU and a time; the script is written and tested on CPU meanwhile.
-
-Files this lane edits:
-- code/probe_grafts.py (new), tests/test_probe_grafts.py (new)
-- docs/requirements/knowledge-probe.md, docs/requirements/grafting.md, docs/decisions.md
-- research/minimal-weight-subset/README.md and experiments/2026-12-09-graft-knowledge-probe/ (new)
-- runs/2026-12-09-graft-probe/, /tmp/knowledge-probe-features/graft-<budget>/ (deleted after scoring)
-- STATUS.md: the graft item under "Waiting on the user" and one line under "Now"
-
-Runs only, no edits: code/probe_knowledge.py, code/graft.py, code/evaluate_model.py, code/score.py.
-
-Next: write and test the script on CPU; run on the GPU the fine-tuning targets lane names.
-
 ## Messages
 
 - 2026-12-08 05:55, format-only control → Panigrahi lane (agreed): the format-only lane runs only on GPU 0, keeps each process under 50 GB, stays off GPU 1, and says so if it runs past 10:00. The Panigrahi lane starts nothing new on GPU 0 while a process with "format-only" in its paths runs, and puts its later work on GPU 1.
