@@ -31,6 +31,8 @@ Each part is scored in multiple choice on the three dev splits (accuracy and mea
 
 On one A100 a process holds about 11 GB for the base and fine-tuned models, 1 GB more once the SVDs exist, and peaks at 35 GB of reserved memory while extracting features.
 
+`code/remove_letter_mass_shift.py` splits the Nov 18 update into a part that keeps the fine-tune's knowledge and a small part c that carries the shift of probability onto A-D. For a multiple-choice prompt, as fine-tuning builds and truncates it (thinking off, answer position next), the letter mass m is the summed probability of A-D and its log-odds l = log m − log(1 − m) is computed from float32 logits as logsumexp(letter logits) − logsumexp(other logits). The objective on a fixed batch of 1,024 `medmcqa_train` prompts is the mean of (l_θ − l_base)²; no gold label enters it or the choice of iterate. Starting from the fine-tuned fp32 weights, the script takes Polyak steps θ ← θ − (L / ‖∇L‖²) ∇L, in fp32 weights under bf16 autocast and micro-batches of 8, halving a step that raises L (up to 10 times). It stops when L falls by no more than 2% in a step, or after 30 steps, and keeps the iterate with the lowest L on a second fixed batch of 1,024 training prompts (the fine-tuned weights included); the two batches are `random.Random(5300).sample` of 2,048 training items. The base targets are computed with the base weights in the same fp32 model, so starting from the base gives L = 0 and no step. Each step logs L on both batches, mean and median mass on both, ‖θ − θ_ft‖, the step size and halvings, and on the first 1,000 `medmcqa_dev` items the mean and median mass and MC accuracy. The kept iterate is saved in fp32 with the tokenizer to `checkpoints/2026-12-13-nov18-without-letter-mass-shift/`, and `runs/2026-12-13-graft-parts/remove-letter-mass-shift/result.json` holds the step log and a description of c = θ_ft − θ_kept: ‖c‖ / ‖Δ‖, cosine(c, Δ), the share of ‖c‖² per layer and per module type, and the stable rank of the 8 matrices with the largest ‖c‖². `graft_parts.py --checkpoint without-letter-mass-shift=<that directory>` then scores `checkpoint-without-letter-mass-shift` (θ_base + Δ − c) and `minus-without-letter-mass-shift` (θ_base + c). On one A100 the process holds about 20 GB.
+
 ## 规则
 
 - The test budget is chosen on dev by a rule fixed beforehand: the smallest budget whose multiple-choice recovery on `medmcqa_dev` is at least 0.90, else 1e-1. The choice is written to `selection.json` before any test split is scored.
@@ -51,6 +53,7 @@ On one A100 a process holds about 11 GB for the base and fine-tuned models, 1 GB
 - code/graft.py: weight_delta, eligible_deltas, kth_largest_bits, magnitude_threshold, graft_masks, apply_graft, graft_breakdown, main
 - code/learn_graft_mask.py: soft_mask, rounded_mask, base_mask, MaskLearner, save_mask, load_mask, main
 - code/finetune.py: letter_loss
+- code/remove_letter_mass_shift.py: letter_log_odds, log_odds, objective, masses, polyak_descent, describe_removed, train_prompts, main
 - code/graft_parts.py: parse_part, checkpoint_path, covered, random_indices, RandomSubset, SVDCache, part_values, build_part, stored_numbers, describe_difference, Scorer, update_registry, summary_rows, summary_markdown, write_summary, sample_items, main
 
 ## 测试
@@ -58,3 +61,4 @@ On one A100 a process holds about 11 GB for the base and fine-tuned models, 1 GB
 - tests/test_graft.py
 - tests/test_learn_graft_mask.py
 - tests/test_graft_parts.py
+- tests/test_remove_letter_mass_shift.py
