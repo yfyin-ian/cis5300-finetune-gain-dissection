@@ -26,18 +26,18 @@ Next: data split, comparison script and run script on CPU; the GPU fine-tune wai
 
 ## Lane: separating format from knowledge in the update
 
-Updated: 2026-12-13 17:35 (America/New_York)
+Updated: 2026-12-13 19:00 (America/New_York)
 
-Doing: three detached jobs on GPU 0, one after another where they would not fit together. `runs/2026-12-13-graft-parts/round-2-worker.sh` scores round 2's 24 parts until about 19:25; `slot-2-followup.sh` scores layers 0-18 minus 0.25 to 1 times the layers 19-27 update until about 18:20. Then `runs/2026-12-13-finetune-non-medical-mc/run.sh` takes the whole GPU (about 45 GB, about 2.5 hours): it fine-tunes Qwen3-1.7B with the Nov 18 settings on `aux_mc_train` without the 10,000 items this lane holds out for scoring, saves `checkpoints/2026-12-13-qwen3-1.7b-non-medical-mc/`, and scores that model and the MedMCQA update minus its update. Results collect in `runs/2026-12-13-graft-parts/summary.md`; `.done` files mark the end of each script.
+Doing: two detached jobs on GPU 0, one after the other. `runs/2026-12-13-finetune-non-medical-mc/run.sh` (started 18:58, about 45 GB) fine-tunes Qwen3-1.7B with the Nov 18 settings on `aux_mc_train` without the 10,000 items this lane holds out, saves `checkpoints/2026-12-13-qwen3-1.7b-non-medical-mc/`, and scores that model and the MedMCQA update minus its update on dev, until about 21:50; `run.done` marks its end. Then `runs/2026-12-13-graft-parts-test/run.sh` scores the twelve parts listed in `runs/2026-12-13-graft-parts/selection.json` on the test splits with `graft_parts.py --test`, until about 23:00 (about 35 GB); its `run.done` marks the end. Dev results are in `runs/2026-12-13-graft-parts/summary.md`, test results will be in `runs/2026-12-13-graft-parts-test/summary.md`.
 
 Files this lane edits:
-- code/graft_parts.py, tests/test_graft_parts.py, code/remove_letter_mass_shift.py, tests/test_remove_letter_mass_shift.py, docs/requirements/grafting.md
+- code/graft_parts.py, tests/test_graft_parts.py, docs/requirements/grafting.md
 - research/minimal-weight-subset/README.md and experiments/2026-12-13-*
-- runs/2026-12-13-graft-parts/, runs/2026-12-13-finetune-non-medical-mc/, checkpoints/2026-12-13-*, /tmp/knowledge-probe-features/part-*
+- runs/2026-12-13-graft-parts/, runs/2026-12-13-graft-parts-test/, runs/2026-12-13-finetune-non-medical-mc/, checkpoints/2026-12-13-*, /tmp/knowledge-probe-features/part-*
 
 Runs only, no edits: code/graft.py, code/evaluate_model.py, code/probe_knowledge.py, code/probe_grafts.py, code/score.py, code/learn_graft_mask.py, code/finetune.py.
 
-Next: write up round 2; compare the non-medical update with the MedMCQA update and graft the MedMCQA update without it; score the chosen parts on the test splits under a rule written beforehand.
+Next: write up the non-medical fine-tune and the test scores of the twelve parts.
 
 ## Messages
 
