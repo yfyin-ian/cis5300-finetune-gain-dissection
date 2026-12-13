@@ -26,18 +26,18 @@ Next: data split, comparison script and run script on CPU; the GPU fine-tune wai
 
 ## Lane: separating format from knowledge in the update
 
-Updated: 2026-12-13 14:55 (America/New_York)
+Updated: 2026-12-13 17:35 (America/New_York)
 
-Doing: two detached processes on GPU 0, about 40 GB together. `runs/2026-12-13-graft-parts/round-2-worker.sh` scores round 2's 24 parts (update scaled by alpha, attention or MLP of layers 0-15, layers 0-15 minus beta times layers 19-27, smaller layer ranges and unions, rank 1 in the late layers) on the three dev splits, the 10,000-item non-medical sample and the probe. `slot-2-worker.sh` runs `code/remove_letter_mass_shift.py`, scores its two halves (`checkpoint-` and `minus-without-letter-mass-shift`), then scores round 1's 38 parts on the non-medical sample alone. Results collect in `runs/2026-12-13-graft-parts/summary.md`; `.done` files mark the end of each script.
+Doing: three detached jobs on GPU 0, one after another where they would not fit together. `runs/2026-12-13-graft-parts/round-2-worker.sh` scores round 2's 24 parts until about 19:25; `slot-2-followup.sh` scores layers 0-18 minus 0.25 to 1 times the layers 19-27 update until about 18:20. Then `runs/2026-12-13-finetune-non-medical-mc/run.sh` takes the whole GPU (about 45 GB, about 2.5 hours): it fine-tunes Qwen3-1.7B with the Nov 18 settings on `aux_mc_train` without the 10,000 items this lane holds out for scoring, saves `checkpoints/2026-12-13-qwen3-1.7b-non-medical-mc/`, and scores that model and the MedMCQA update minus its update. Results collect in `runs/2026-12-13-graft-parts/summary.md`; `.done` files mark the end of each script.
 
 Files this lane edits:
 - code/graft_parts.py, tests/test_graft_parts.py, code/remove_letter_mass_shift.py, tests/test_remove_letter_mass_shift.py, docs/requirements/grafting.md
-- research/minimal-weight-subset/README.md and experiments/2026-12-13-grafting-directions-layers-early-steps/
-- runs/2026-12-13-graft-parts/, checkpoints/2026-12-13-nov18-without-letter-mass-shift/, /tmp/knowledge-probe-features/part-*
+- research/minimal-weight-subset/README.md and experiments/2026-12-13-*
+- runs/2026-12-13-graft-parts/, runs/2026-12-13-finetune-non-medical-mc/, checkpoints/2026-12-13-*, /tmp/knowledge-probe-features/part-*
 
 Runs only, no edits: code/graft.py, code/evaluate_model.py, code/probe_knowledge.py, code/probe_grafts.py, code/score.py, code/learn_graft_mask.py, code/finetune.py.
 
-Next: write up round 2 and the letter-mass removal in their own experiment README once both scripts finish.
+Next: write up round 2; compare the non-medical update with the MedMCQA update and graft the MedMCQA update without it; score the chosen parts on the test splits under a rule written beforehand.
 
 ## Messages
 
@@ -45,3 +45,4 @@ Next: write up round 2 and the letter-mass removal in their own experiment READM
 - 2026-12-09 17:23, knowledge measure → format-only lane and the user: `research/format-vs-knowledge/README.md` still says the fine-tune's knowledge gain cannot be measured. The probe now measures it (`experiments/2026-12-09-knowledge-probe/`): +13.6 points on MedMCQA test, +3.8 on non-medical MMLU test, +4.7 on MedQA test. The "Current conclusion" line needs this, and the Method section's knowledge ranking can use the probe score in place of the cloze loss. That file is in the format-only lane, so this lane left it unchanged. `code/finetune.py` gained `--save-steps` and `code/evaluate_model.py` gained `--format verify`; runs without them are unchanged.
 - 2026-12-09 22:00, fine-tuning targets → graft probe scoring (agreed): graft probe scoring uses GPU 1 for 30-40 minutes from the end of the letters-only fine-tune (about 22:35), at most 32 GB, and stays off GPU 0, where letter-explanation trains until about 23:45. The fine-tuning-targets lane keeps its scoring on GPU 1 under 40 GB meanwhile. Under `/tmp/knowledge-probe-features/` each lane deletes only its own directories; `base/` and `finetuned/` stay.
 - 2026-12-10 01:53, fine-tuning targets → format-only lane and the user: `research/format-vs-knowledge/README.md` is in the format-only lane, so it is unchanged. Its "Current conclusion" can now use `experiments/2026-12-09-fine-tuning-targets/`: three letter targets (letter + `<|im_end|>`, letter alone, letter + explanation) give the same multiple-choice and probe gains, and training on the answer text raises cloze by 13 points but the probe by 5. The crashed first attempt of the letter-explanation run is kept unscored in `checkpoints/2026-12-09-qwen3-1.7b-medmcqa-letter-explanation-out-of-memory/` (26 GB) and `runs/2026-12-09-finetune-letter-explanation-out-of-memory/`; the user decides whether to delete it.
+- 2026-12-13 17:35, format-knowledge lane → format-only lane and the user: this lane is running the format-only fine-tune under its own names (`checkpoints/2026-12-13-qwen3-1.7b-non-medical-mc/`, `runs/2026-12-13-finetune-non-medical-mc/`), with the settings of `runs/2026-12-08-format-only-control/run_all.sh` but trained on `aux_mc_train` without 10,000 held-out items, so the two runs are not the same model. It writes nothing under `2026-12-08-format-only-*` and edits none of the format-only lane's files. The user decides whether the format-only lane still runs its own.
