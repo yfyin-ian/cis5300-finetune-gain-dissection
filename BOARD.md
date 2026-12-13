@@ -24,6 +24,21 @@ Runs only, no edits: code/finetune.py, code/graft.py, code/evaluate_model.py, co
 
 Next: data split, comparison script and run script on CPU; the GPU fine-tune waits until a GPU is free of the SGD sweep.
 
+## Lane: separating format from knowledge in the update
+
+Updated: 2026-12-13 04:30 (America/New_York)
+
+Doing: grafting parts of the Nov 18 update other than its largest entries, each scored on the three dev splits in multiple choice (accuracy and probability on A-D) and with the knowledge probe on `medmcqa_dev`. First round: random subsets with and without rescaling, the top singular directions of each block matrix and what is left without them, ranges of layers, and the final update minus the update of an early snapshot. Uses GPU 0.
+
+Files this lane edits:
+- code/graft_parts.py (new), tests/test_graft_parts.py (new), docs/requirements/grafting.md
+- research/minimal-weight-subset/README.md and experiments/2026-12-13-grafting-directions-layers-early-steps/
+- runs/2026-12-13-graft-parts/, /tmp/knowledge-probe-features/part-*
+
+Runs only, no edits: code/graft.py, code/evaluate_model.py, code/probe_knowledge.py, code/probe_grafts.py, code/score.py.
+
+Next: score the first round, then choose the next parts from what separates the probe gain from the probability on A-D.
+
 ## Messages
 
 - 2026-12-08 05:55, format-only control → Panigrahi lane (agreed): the format-only lane runs only on GPU 0, keeps each process under 50 GB, stays off GPU 1, and says so if it runs past 10:00. The Panigrahi lane starts nothing new on GPU 0 while a process with "format-only" in its paths runs, and puts its later work on GPU 1.
