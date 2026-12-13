@@ -1,0 +1,190 @@
+"""Checks for graft_parts.py on tiny Qwen3 models, CPU only."""
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+transformers = pytest.importorskip("transformers")
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "code"))
+
+spec = importlib.util.spec_from_file_location("graft_parts", ROOT / "code" / "graft_parts.py")
+graft_parts = importlib.util.module_from_spec(spec)
+sys.modules["graft_parts"] = graft_parts  # dataclasses look the module up while building Part
+spec.loader.exec_module(graft_parts)
+
+N_LAYERS = 2
+
+
+def tiny_qwen3(seed: int):
+    config = transformers.Qwen3Config(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=N_LAYERS,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        tie_word_embeddings=True,
+    )
+    torch.manual_seed(seed)
+    model = transformers.Qwen3ForCausalLM(config).float().eval()
+    # Norm weights start at exactly 1; perturb them so every tensor has a nonzero delta.
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(0.01 * torch.randn_like(p))
+    return model
+
+
+@pytest.fixture(scope="module")
+def pair():
+    return tiny_qwen3(0), tiny_qwen3(1)
+
+
+def params(model):
+    return {name: p.detach().clone() for name, p in model.named_parameters()}
+
+
+def build(label, base, ft, svd=None, ckpt=None, seed=graft_parts.SEED):
+    return params(graft_parts.build_part(graft_parts.parse_part(label), base, ft, svd, ckpt, seed))
+
+
+def update(label, base, ft, **kwargs):
+    b = params(base)
+    return {name: value - b[name] for name, value in build(label, base, ft, **kwargs).items()}
+
+
+def test_parse_part_labels():
+    parse = graft_parts.parse_part
+    assert parse("random-1e-2") == graft_parts.Part("random-1e-2", "random", fraction=0.01)
+    assert parse("random-1e-1-rescaled").rescaled and parse("random-1e-1-rescaled").fraction == 0.1
+    assert (parse("layers-4-27").first, parse("layers-4-27").last) == (4, 27)
+    assert parse("rank-16").kind == "rank" and parse("rank-16").rank == 16
+    assert parse("rank-rest-4").kind == "rank-rest" and parse("rank-rest-4").rank == 4
+    assert parse("minus-step-10", "snapshots").checkpoint == str(Path("snapshots") / "step-10")
+    with pytest.raises(ValueError):
+        parse("top-1e-2")
+
+
+def test_blocks_and_embedding_together_give_the_fine_tuned_model(pair):
+    base, ft = pair
+    blocks, embedding, f, b = build("blocks", base, ft), build("embedding", base, ft), params(ft), params(base)
+    for name in b:
+        in_block = name.startswith("model.layers.")
+        assert torch.equal(blocks[name], f[name] if in_block else b[name])
+        assert torch.equal(embedding[name], b[name] if in_block else f[name])
+    assert {n for n in b if not n.startswith("model.layers.")} == {"model.embed_tokens.weight", "model.norm.weight"}
+
+
+def test_all_layers_equal_blocks_and_a_range_touches_only_its_layers(pair):
+    base, ft = pair
+    blocks = build("blocks", base, ft)
+    every = build(f"layers-0-{N_LAYERS - 1}", base, ft)
+    assert all(torch.equal(blocks[n], every[n]) for n in blocks)
+    first, b, f = build("layers-0-0", base, ft), params(base), params(ft)
+    for name in b:
+        expected = f[name] if name.startswith("model.layers.0.") else b[name]
+        assert torch.equal(first[name], expected)
+
+
+def test_rank_and_rest_sum_to_the_blocks_update_and_rank_is_bounded(pair):
+    base, ft = pair
+    svd = graft_parts.SVDCache()
+    blocks = update("blocks", base, ft)
+    for r in (1, 3):
+        low = update(f"rank-{r}", base, ft, svd=svd)
+        rest = update(f"rank-rest-{r}", base, ft, svd=svd)
+        for name, p in base.named_parameters():
+            if not name.startswith("model.layers."):
+                assert not low[name].any() and not rest[name].any()
+                continue
+            if p.dim() == 1:  # norm weights take their full update in both
+                assert torch.equal(low[name], blocks[name]) and torch.equal(rest[name], blocks[name])
+                continue
+            assert torch.allclose(low[name] + rest[name], blocks[name], atol=1e-6)
+            assert torch.linalg.matrix_rank(low[name], atol=1e-5) <= r
+    # Full rank reproduces the blocks part.
+    full = update("rank-32", base, ft, svd=svd)
+    assert all(torch.allclose(full[n], blocks[n], atol=1e-6) for n in blocks)
+    # The SVDs were computed once, one per block matrix.
+    assert len(svd.cache) == sum(p.dim() == 2 for n, p in base.named_parameters() if n.startswith("model.layers."))
+
+
+def test_random_part_grafts_exactly_k_entries_reproducibly(pair):
+    base, ft = pair
+    b, f = params(base), params(ft)
+    total = sum(p.numel() for p in b.values())
+    for fraction in ("1e-1", "0.37"):
+        k = round(float(fraction) * total)
+        grafted = build(f"random-{fraction}", base, ft)
+        changed = sum(int((grafted[n] != b[n]).sum()) for n in b)
+        assert changed == k
+        # Chosen entries take the fine-tuned value itself.
+        assert all(torch.equal(grafted[n][grafted[n] != b[n]], f[n][grafted[n] != b[n]]) for n in b)
+        again = build(f"random-{fraction}", base, ft)
+        assert all(torch.equal(grafted[n], again[n]) for n in b)
+        other = build(f"random-{fraction}", base, ft, seed=1)
+        assert any(not torch.equal(grafted[n], other[n]) for n in b)
+        # The rescaled variant adds mask * delta / f on the same entries.
+        rescaled = update(f"random-{fraction}-rescaled", base, ft)
+        for n in b:
+            mask = grafted[n] != b[n]
+            expected = torch.where(mask, (f[n] - b[n]) / float(fraction), torch.zeros_like(b[n]))
+            assert torch.allclose(rescaled[n], expected, rtol=1e-5, atol=1e-7)
+
+
+def test_random_indices_are_distinct_sorted_and_in_range():
+    idx = graft_parts.random_indices(1000, 400, 5300, "cpu")
+    assert idx.numel() == 400 and torch.unique(idx).numel() == 400
+    assert torch.equal(idx, idx.sort().values) and int(idx.min()) >= 0 and int(idx.max()) < 1000
+    assert torch.equal(idx, graft_parts.random_indices(1000, 400, 5300, "cpu"))
+    assert graft_parts.random_indices(1000, 1000, 1, "cpu").tolist() == list(range(1000))
+
+
+def test_minus_a_checkpoint(pair):
+    base, ft = pair
+    b, f = params(base), params(ft)
+    minus_base = build("minus-x", base, ft, ckpt=base)
+    assert all(torch.equal(minus_base[n], f[n]) for n in b)
+    minus_ft = build("minus-x", base, ft, ckpt=ft)
+    assert all(torch.allclose(minus_ft[n], b[n], atol=1e-7) for n in b)
+    with pytest.raises(ValueError):
+        build("minus-x", base, ft)
+
+
+def test_stored_numbers(pair):
+    base, _ = pair
+    p = dict(base.named_parameters())
+    total = sum(t.numel() for t in p.values())
+    block = sum(t.numel() for n, t in p.items() if n.startswith("model.layers."))
+    layer0 = sum(t.numel() for n, t in p.items() if n.startswith("model.layers.0."))
+    one_d = sum(t.numel() for n, t in p.items() if n.startswith("model.layers.") and t.dim() == 1)
+    rows_cols = sum(sum(t.shape) for n, t in p.items() if n.startswith("model.layers.") and t.dim() == 2)
+    count = lambda label: graft_parts.stored_numbers(graft_parts.parse_part(label), base)  # noqa: E731
+    assert count("random-1e-1") == round(0.1 * total)
+    assert count("random-1e-1-rescaled") == round(0.1 * total)
+    assert count("blocks") == block and count("embedding") == total - block
+    assert count("layers-0-0") == layer0
+    assert count("rank-2") == 2 * rows_cols + one_d
+    assert count("rank-rest-2") == block
+    assert count("minus-step-10") == total
+
+
+def test_snapshot_description_counts_changed_entries_and_rows(pair):
+    base, _ = pair
+    other = graft_parts.copy.deepcopy(base)
+    with torch.no_grad():
+        other.model.embed_tokens.weight[[3, 5], 0] += 1.0
+        other.model.layers[1].mlp.down_proj.weight[0, :4] += 1.0
+    report = graft_parts.describe_difference(base, other)
+    assert report["changed"] == 6
+    assert report["by_module_type"]["embed_tokens"]["changed"] == 2
+    assert report["by_module_type"]["down_proj"]["changed"] == 4
+    assert report["by_layer"]["1"]["changed"] == 4 and report["by_layer"]["0"]["changed"] == 0
+    assert report["embedding"]["rows_touched"] == 2
+    json.dumps(report)

@@ -1,0 +1,690 @@
+"""Graft parts of the fine-tuning update other than its largest entries, and score each.
+
+The update is delta = theta_ft - theta_base in fp32 (fine-tuned fp32 master
+weights minus the base weights upcast), one tensor per distinct parameter as
+graft.weight_delta gives it: the tied embedding / LM head counts once, so
+N = 1,720,574,976 for Qwen3-1.7B. Each part builds
+
+    theta = theta_base + part(delta)
+
+in fp32 and casts it to the base model's dtype (bf16), the precision every
+model is scored in. Part labels (they name the output directories):
+
+  random-<f>             a uniformly random subset of round(f * N) entries; the
+                         chosen entries take the fine-tuned value itself, as
+                         graft.apply_graft does with ft_model
+  random-<f>-rescaled    the same subset, its update multiplied by 1/f
+                         (base + delta * mask / f, as in DARE, Yu et al. 2024)
+  blocks                 all of delta inside the transformer blocks (model.layers.*);
+                         tied embedding / LM head and final norm stay at base
+  embedding              the reverse: tied embedding / LM head and final norm
+                         take delta, the blocks stay at base
+  layers-<a>-<b>         all of delta in blocks a..b (0-indexed, inclusive),
+                         everything else at base
+  rank-<r>               every 2-D block matrix takes the best rank-r
+                         approximation of its delta (top r singular triplets,
+                         SVD in fp32 on the device); 1-D block tensors (norm
+                         weights) take their full delta; embedding and final
+                         norm at base
+  rank-rest-<r>          the same, but each matrix keeps delta minus its best
+                         rank-r approximation
+  minus-<name>           all of delta minus (theta_ckpt - theta_base), i.e.
+                         theta = theta_ft - (theta_ckpt - theta_base), over all
+                         parameters; <name> is a directory under --snapshot-dir
+                         (e.g. minus-step-10)
+
+Wherever a part takes the full delta of a tensor, the tensor takes the
+fine-tuned value itself, so blocks + embedding together give the saved bf16
+fine-tuned checkpoint in every entry.
+
+The random subset is exactly k = round(f * N) positions in the flat index
+range of all N entries (parameters in named_parameters() order, row-major
+inside each tensor), drawn on the device with a torch generator seeded --seed
+(5300): uniform integers are drawn and deduplicated until at least k distinct
+ones are in hand, and a random permutation keeps k of them. The subset is
+uniform among all k-subsets and the same on every run on the same device type;
+random-<f> and random-<f>-rescaled use the same subset.
+
+Singular value decompositions are computed once per process, the first time a
+rank part needs them, and keep the top --max-rank (256) triplets per matrix.
+
+Stored numbers of a part (how many numbers describe it): the entry count for
+random subsets, blocks, embedding and layer ranges; r * (rows + cols) summed
+over the block matrices plus the 1-D block entries for rank-r; the entry count
+of the tensors the part covers for rank-rest-r (the blocks) and minus-* (all N).
+
+Scoring, for each part (dev splits only):
+  - multiple choice on --splits with evaluate_model.predict and
+    write_predictions: <label>/<split>.mc.jsonl and .mc.meta.json (accuracy,
+    letter_mass_mean);
+  - knowledge probe on --probe-split: features under the tag part-<label>,
+    written as probe_grafts.extract_graft writes them, then the nested
+    cross-validation of probe_knowledge.py cv (its cmd_cv, after the model
+    leaves the device): <label>/<split>.probe-plain.jsonl and .meta.json. The
+    feature cache directory is deleted afterwards;
+  - score.py recovery against the base and fine-tuned reference predictions:
+    <label>/<split>.mc.score.json and <label>/<split>.probe-plain.score.json.
+  <label>/part.json is written last; a part with it is skipped. After each part
+  summary.json and summary.md in the run directory are rewritten from every
+  finished part.
+
+--limit N scores only the first N items of each split and writes to
+<out-dir>-limit-N, with the gold and reference files cut to the same items.
+
+--describe-snapshots step-10 step-20 ... writes snapshot-differences.json:
+how many entries of each bf16 snapshot differ from the bf16 base model, per
+module type and per layer, and the embedding rows touched. No scoring.
+
+Usage (two workers can share the run directory with disjoint --parts):
+
+    CUDA_VISIBLE_DEVICES=0 uv run --no-sync python code/graft_parts.py \\
+        --parts blocks embedding rank-16 random-1e-2 layers-0-3 minus-step-10
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import gc
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import evaluate_model  # noqa: E402
+import graft  # noqa: E402
+import probe_grafts  # noqa: E402
+import probe_knowledge  # noqa: E402
+import score  # noqa: E402
+
+FT = "checkpoints/2026-11-18-qwen3-1.7b-medmcqa/fp32"
+SNAPSHOT_DIR = "checkpoints/2026-12-09-qwen3-1.7b-medmcqa-snapshots/steps"
+OUT_DIR = "runs/2026-12-13-graft-parts"
+SPLITS = ["data/splits/medmcqa_dev.jsonl", "data/splits/medqa_dev.jsonl", "data/splits/mmlu_nonmed_dev.jsonl"]
+PROBE_SPLIT = "data/splits/medmcqa_dev.jsonl"
+MC_REF = {"base": "runs/2026-11-18-base-model", "finetuned": "runs/2026-11-18-finetuned"}
+PROBE_REF = {"base": "runs/2026-12-09-knowledge-probe/base", "finetuned": "runs/2026-12-09-knowledge-probe/finetuned"}
+VARIANT = "plain"
+SEED = 5300
+MAX_RANK = 256
+KIND_ORDER = ["reference", "random", "blocks", "embedding", "rank", "rank-rest", "layers", "minus"]
+
+
+# ---------------------------------------------------------------------------
+# Parts
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Part:
+    label: str
+    kind: str  # random, blocks, embedding, layers, rank, rank-rest, minus
+    fraction: float | None = None
+    rescaled: bool = False
+    first: int | None = None
+    last: int | None = None
+    rank: int | None = None
+    checkpoint: str | None = None
+
+
+_PATTERNS = [
+    (re.compile(r"random-(?P<f>[0-9.eE+-]+?)(?P<rescaled>-rescaled)?"), "random"),
+    (re.compile(r"blocks"), "blocks"),
+    (re.compile(r"embedding"), "embedding"),
+    (re.compile(r"layers-(?P<a>\d+)-(?P<b>\d+)"), "layers"),
+    (re.compile(r"rank-rest-(?P<r>\d+)"), "rank-rest"),
+    (re.compile(r"rank-(?P<r>\d+)"), "rank"),
+    (re.compile(r"minus-(?P<name>.+)"), "minus"),
+]
+
+
+def parse_part(label: str, snapshot_dir: str = SNAPSHOT_DIR) -> Part:
+    for pattern, kind in _PATTERNS:
+        match = pattern.fullmatch(label)
+        if not match:
+            continue
+        if kind == "random":
+            fraction = float(match["f"])
+            if not 0 <= fraction <= 1:
+                raise ValueError(f"{label}: fraction must be in [0, 1]")
+            if match["rescaled"] and fraction == 0:
+                raise ValueError(f"{label}: cannot rescale by 1/0")
+            return Part(label, kind, fraction=fraction, rescaled=bool(match["rescaled"]))
+        if kind == "layers":
+            first, last = int(match["a"]), int(match["b"])
+            if first > last:
+                raise ValueError(f"{label}: first layer after last")
+            return Part(label, kind, first=first, last=last)
+        if kind in ("rank", "rank-rest"):
+            return Part(label, kind, rank=int(match["r"]))
+        if kind == "minus":
+            return Part(label, kind, checkpoint=str(Path(snapshot_dir) / match["name"]))
+        return Part(label, kind)
+    raise ValueError(f"unknown part label {label!r}")
+
+
+def is_block(name: str) -> bool:
+    return name.startswith(graft.BLOCK_PREFIX)
+
+
+def in_layers(name: str, first: int, last: int) -> bool:
+    layer = graft.layer_index(name)
+    return is_block(name) and layer != "none" and first <= int(layer) <= last
+
+
+def random_k(total: int, fraction: float) -> int:
+    """Entries in a random part: round(fraction * N), Python's round, clamped to [0, N]."""
+    return min(max(int(round(fraction * total)), 0), total)
+
+
+def random_indices(total: int, k: int, seed: int, device) -> torch.Tensor:
+    """A uniformly random k-subset of range(total), sorted (int64), reproducible from seed on one device.
+
+    Uniform integers are drawn and deduplicated until at least k distinct ones
+    are in hand; a random permutation then keeps k of them. Every step treats
+    all positions alike, so the subset is uniform among all k-subsets.
+    """
+    generator = torch.Generator(device=device).manual_seed(seed)
+    chosen = torch.empty(0, dtype=torch.int64, device=device)
+    while chosen.numel() < k:
+        need = k - chosen.numel()
+        draw = torch.randint(0, total, (need + need // 8 + 1024,), generator=generator, device=device)
+        chosen = torch.unique(torch.cat([chosen, draw]))
+        del draw
+    keep = torch.randperm(chosen.numel(), generator=generator, device=device)[:k]
+    return chosen[keep].sort().values
+
+
+class RandomSubset:
+    """The chosen entries of a random part, as per-tensor boolean masks (parameters in named_parameters() order)."""
+
+    def __init__(self, shapes: dict[str, torch.Size], fraction: float, seed: int, device):
+        sizes = [math.prod(s) for s in shapes.values()]
+        self.total = sum(sizes)
+        self.k = random_k(self.total, fraction)
+        self.shapes = shapes
+        self.indices = random_indices(self.total, self.k, seed, device)
+        offsets = np.cumsum([0] + sizes)
+        self.offsets = dict(zip(shapes, offsets[:-1].tolist()))
+
+    def mask(self, name: str, device) -> torch.Tensor:
+        shape = self.shapes[name]
+        start, size = self.offsets[name], math.prod(shape)
+        lo, hi = torch.searchsorted(self.indices, torch.tensor([start, start + size], device=self.indices.device))
+        mask = torch.zeros(size, dtype=torch.bool, device=device)
+        mask[(self.indices[lo:hi] - start).to(device)] = True
+        return mask.view(shape)
+
+
+class SVDCache:
+    """Top singular triplets of each block matrix's delta, computed once per process."""
+
+    def __init__(self, max_rank: int = MAX_RANK):
+        self.max_rank = max_rank
+        self.cache: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self.seconds = 0.0
+
+    def get(self, name: str, delta: torch.Tensor):
+        if name not in self.cache:
+            t0 = time.time()
+            u, s, vh = torch.linalg.svd(delta, full_matrices=False)
+            keep = min(self.max_rank, s.numel())
+            self.cache[name] = (u[:, :keep].contiguous(), s[:keep].contiguous(), vh[:keep].contiguous())
+            del u, s, vh
+            self.seconds += time.time() - t0
+        return self.cache[name]
+
+    def low_rank(self, name: str, delta: torch.Tensor, r: int) -> torch.Tensor:
+        u, s, vh = self.get(name, delta)
+        if r > s.numel() and s.numel() < min(delta.shape):
+            raise ValueError(f"rank {r} exceeds the {s.numel()} triplets kept for {name}")
+        r = min(r, s.numel())
+        return (u[:, :r] * s[:r]) @ vh[:r]
+
+
+def part_values(part: Part, base_model, ft_model, svd: SVDCache | None = None, ckpt_model=None,
+                seed: int = SEED):
+    """Yield (name, new fp32 value) for every parameter the part changes; others keep the base value.
+
+    Values are built on the base parameter's device. Where a part takes the
+    full delta of a tensor, the value is the fine-tuned tensor itself.
+    """
+    base = dict(base_model.named_parameters())
+    ft = dict(ft_model.named_parameters())
+    if base.keys() != ft.keys():
+        raise ValueError("base and fine-tuned parameter names differ")
+    ckpt = dict(ckpt_model.named_parameters()) if ckpt_model is not None else None
+    if part.kind == "minus" and ckpt is None:
+        raise ValueError(f"{part.label} needs ckpt_model")
+    subset = None
+    if part.kind == "random":
+        device = next(iter(base.values())).device
+        subset = RandomSubset({n: p.shape for n, p in base.items()}, part.fraction, seed, device)
+
+    for name, p in base.items():
+        device = p.device
+        b = p.detach().float()
+        f = ft[name].detach().to(device=device, dtype=torch.float32)
+        if part.kind == "random":
+            mask = subset.mask(name, device)
+            if part.rescaled:
+                yield name, b + torch.where(mask, (f - b) / part.fraction, torch.zeros_like(b))
+            else:
+                yield name, torch.where(mask, f, b)
+        elif part.kind == "blocks":
+            if is_block(name):
+                yield name, f
+        elif part.kind == "embedding":
+            if not is_block(name):
+                yield name, f
+        elif part.kind == "layers":
+            if in_layers(name, part.first, part.last):
+                yield name, f
+        elif part.kind in ("rank", "rank-rest"):
+            if not is_block(name):
+                continue
+            if p.dim() != 2:
+                yield name, f
+                continue
+            delta = f - b
+            approx = svd.low_rank(name, delta, part.rank)
+            yield name, b + (approx if part.kind == "rank" else delta - approx)
+        elif part.kind == "minus":
+            c = ckpt[name].detach().to(device=device, dtype=torch.float32)
+            yield name, f - (c - b)
+        else:
+            raise ValueError(part.kind)
+
+
+def build_part(part: Part, base_model, ft_model, svd: SVDCache | None = None, ckpt_model=None, seed: int = SEED):
+    """A copy of base_model with the part's update added (built in fp32, cast to the base dtype)."""
+    model = copy.deepcopy(base_model)
+    params = dict(model.named_parameters())
+    with torch.no_grad():
+        for name, value in part_values(part, base_model, ft_model, svd, ckpt_model, seed):
+            params[name].copy_(value.to(params[name].dtype))
+    return model
+
+
+def stored_numbers(part: Part, base_model) -> int:
+    params = dict(base_model.named_parameters())
+    if part.kind == "random":
+        return random_k(sum(p.numel() for p in params.values()), part.fraction)
+    if part.kind == "blocks":
+        return sum(p.numel() for n, p in params.items() if is_block(n))
+    if part.kind == "embedding":
+        return sum(p.numel() for n, p in params.items() if not is_block(n))
+    if part.kind == "layers":
+        return sum(p.numel() for n, p in params.items() if in_layers(n, part.first, part.last))
+    if part.kind == "rank":
+        return sum((part.rank * sum(p.shape) if p.dim() == 2 else p.numel())
+                   for n, p in params.items() if is_block(n))
+    if part.kind == "rank-rest":
+        return sum(p.numel() for n, p in params.items() if is_block(n))
+    if part.kind == "minus":
+        return sum(p.numel() for p in params.values())
+    raise ValueError(part.kind)
+
+
+# ---------------------------------------------------------------------------
+# Snapshot description
+# ---------------------------------------------------------------------------
+
+
+def describe_difference(base_model, other_model) -> dict:
+    """Entries of other_model that differ from base_model, per module type, per layer, embedding rows touched."""
+    other = dict(other_model.named_parameters())
+    by_type = defaultdict(lambda: {"changed": 0, "size": 0})
+    by_layer = defaultdict(lambda: {"changed": 0, "size": 0})
+    total_changed, total, embedding = 0, 0, None
+    with torch.no_grad():
+        for name, p in base_model.named_parameters():
+            q = other[name].to(device=p.device, dtype=p.dtype)
+            changed = q != p
+            count = int(changed.sum())
+            total_changed += count
+            total += p.numel()
+            for key, table in ((graft.module_type(name), by_type), (graft.layer_index(name), by_layer)):
+                table[key]["changed"] += count
+                table[key]["size"] += p.numel()
+            if graft.module_type(name) == "embed_tokens":
+                embedding = {"tensor": name, "rows": p.shape[0], "rows_touched": int(changed.any(dim=1).sum()),
+                             "changed": count}
+    layers = sorted(by_layer, key=lambda k: (k == "none", int(k) if k.isdigit() else 0))
+    return {"changed": total_changed, "size": total, "share": total_changed / total,
+            "by_module_type": dict(by_type), "by_layer": {k: by_layer[k] for k in layers}, "embedding": embedding}
+
+
+# ---------------------------------------------------------------------------
+# Scoring
+# ---------------------------------------------------------------------------
+
+
+def split_name(path: str) -> str:
+    return Path(path).stem
+
+
+def mc_paths(part_dir: Path, split: str) -> tuple[Path, Path]:
+    pred = part_dir / f"{split_name(split)}.mc.jsonl"
+    return pred, pred.with_name(pred.name.removesuffix(".jsonl") + ".score.json")
+
+
+def probe_paths(part_dir: Path, split: str) -> tuple[Path, Path]:
+    pred = part_dir / f"{split_name(split)}.probe-{VARIANT}.jsonl"
+    return pred, pred.with_name(pred.name.removesuffix(".jsonl") + ".score.json")
+
+
+def write_score(gold: str, pred: Path, base: str, ft: str, out: Path) -> dict:
+    """What score.py --gold --pred --base --ft --json prints, written to out."""
+    result = score.score(gold, pred, base, ft)
+    out.write_text(json.dumps(result, indent=2) + "\n")
+    return result
+
+
+def mc_done(part_dir: Path, split: str) -> bool:
+    pred, sc = mc_paths(part_dir, split)
+    return pred.exists() and pred.with_name(pred.name.removesuffix(".jsonl") + ".meta.json").exists() and sc.exists()
+
+
+def probe_done(part_dir: Path, split: str) -> bool:
+    pred, sc = probe_paths(part_dir, split)
+    return pred.exists() and pred.with_name(pred.name.removesuffix(".jsonl") + ".meta.json").exists() and sc.exists()
+
+
+def subset_jsonl(src: str | Path, dst: Path, ids: list[str]) -> Path:
+    """Copy the lines of src whose id is in ids, in ids' order (for --limit runs)."""
+    rows = {row["id"]: row for row in evaluate_model.read_jsonl(src)}
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text("".join(json.dumps(rows[i]) + "\n" for i in ids))
+    return dst
+
+
+class Scorer:
+    """Holds the base and fine-tuned models on the device and scores parts into one run directory."""
+
+    def __init__(self, args):
+        self.args = args
+        self.device = args.device
+        self.out = Path(args.out_dir)
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.items = {s: evaluate_model.read_jsonl(s)[: args.limit] for s in sorted(set(args.splits + [args.probe_split]))}
+        self.gold, self.mc_ref, self.probe_ref = {}, {}, {}
+        self._reference_files()
+        t0 = time.time()
+        self.base_model, self.tokenizer = evaluate_model.load_model(args.base, self.device)
+        self.ft_model = graft.load_ft(args.ft, self.device)
+        self.load_seconds = time.time() - t0
+        self.total = sum(p.numel() for p in self.base_model.parameters())
+        self.svd = SVDCache(args.max_rank)
+        self.commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        print(f"loaded base and ft in {self.load_seconds:.0f}s; N = {self.total:,}", flush=True)
+
+    def _reference_files(self):
+        """Gold and reference prediction paths; with --limit, copies cut to the scored items."""
+        for split, items in self.items.items():
+            name = split_name(split)
+            mc = {k: f"{v}/{name}.mc.jsonl" for k, v in MC_REF.items()}
+            probe = {k: f"{v}/{name}.probe-{VARIANT}.jsonl" for k, v in PROBE_REF.items()}
+            gold = split
+            if self.args.limit:
+                ids = [item["id"] for item in items]
+                ref = self.out / "references"
+                gold = str(subset_jsonl(split, ref / f"{name}.jsonl", ids))
+                mc = {k: str(subset_jsonl(v, ref / k / Path(v).name, ids)) for k, v in mc.items()}
+                if split == self.args.probe_split:
+                    probe = {k: str(subset_jsonl(v, ref / k / Path(v).name, ids)) for k, v in probe.items()}
+            self.gold[split], self.mc_ref[split], self.probe_ref[split] = gold, mc, probe
+
+    def tag(self, label: str) -> str:
+        return f"part-{label}" + (f"-limit-{self.args.limit}" if self.args.limit else "")
+
+    def run(self, label: str) -> None:
+        part = parse_part(label, self.args.snapshot_dir)
+        part_dir = self.out / label
+        if (part_dir / "part.json").exists():
+            print(f"{label}: done, skipped", flush=True)
+            return
+        part_dir.mkdir(parents=True, exist_ok=True)
+        if self.device.startswith("cuda"):
+            torch.cuda.reset_peak_memory_stats()
+        seconds = {}
+        need_mc = [s for s in self.args.splits if not mc_done(part_dir, s)]
+        need_probe = not probe_done(part_dir, self.args.probe_split)
+
+        stored = stored_numbers(part, self.base_model)
+        info_part = {"label": label, "kind": part.kind, "base": self.args.base, "ft": self.args.ft,
+                     "stored_numbers": stored, "total": self.total}
+        if part.checkpoint:
+            info_part["checkpoint"] = part.checkpoint
+        if part.kind == "random":
+            info_part["seed"] = self.args.seed
+
+        if need_mc or need_probe:
+            t0 = time.time()
+            ckpt = graft.load_ft(part.checkpoint, self.device) if part.kind == "minus" else None
+            svd_before = self.svd.seconds
+            model = build_part(part, self.base_model, self.ft_model, self.svd, ckpt, self.args.seed)
+            del ckpt
+            if self.device.startswith("cuda"):
+                torch.cuda.empty_cache()  # return what the random draw or the SVDs held before scoring
+            seconds["build"] = round(time.time() - t0, 1)
+            seconds["svd"] = round(self.svd.seconds - svd_before, 1)
+            print(f"{label}: built in {seconds['build']:.0f}s (svd {seconds['svd']:.0f}s), "
+                  f"stored numbers {stored:,} ({stored / self.total:.4g} of N)", flush=True)
+            model_name = f"part {label} of {self.args.ft} onto {self.args.base}"
+            for split in need_mc:
+                items = self.items[split]
+                t0 = time.time()
+                rows, extra = evaluate_model.predict(model, self.tokenizer, items, "mc", self.args.batch_size,
+                                                     evaluate_model.DEFAULT_MAX_TOKENS, self.device)
+                mc_seconds = time.time() - t0
+                seconds[f"mc.{split_name(split)}"] = round(mc_seconds, 1)
+                info = {"model": model_name, "split": split, "format": "mc", "n": len(items),
+                        "batch_size": self.args.batch_size, "load_seconds": seconds["build"],
+                        "total_seconds": round(seconds["build"] + mc_seconds, 1)}
+                pred, sc = mc_paths(part_dir, split)
+                evaluate_model.write_predictions(pred, items, rows, info, {**extra, "part": info_part})
+                write_score(self.gold[split], pred, self.mc_ref[split]["base"], self.mc_ref[split]["finetuned"], sc)
+            if need_probe:
+                split = self.args.probe_split
+                tag = self.tag(label)
+                info = {"model": model_name, "load_seconds": seconds["build"], "graft": info_part}
+                npy, shape, ex_seconds = probe_grafts.extract_graft(
+                    model, self.tokenizer, self.items[split], split, VARIANT, tag, info,
+                    self.args.probe_batch_size, self.args.probe_max_tokens, self.device)
+                seconds["extract"] = round(ex_seconds, 1)
+                print(f"{label}: features {shape} in {ex_seconds:.0f}s", flush=True)
+            if self.device.startswith("cuda"):
+                seconds["peak_allocated_gib_before_cv"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
+            del model
+            gc.collect()
+            if self.device.startswith("cuda"):
+                torch.cuda.empty_cache()
+
+        if need_probe:
+            split = self.args.probe_split
+            tag = self.tag(label)
+            t0 = time.time()
+            probe_knowledge.cmd_cv(argparse.Namespace(
+                tag=tag, split=split, variant=VARIANT, no_question=False, device=self.device,
+                lambdas=sorted(probe_knowledge.LAMBDAS), out_dir=str(part_dir)))
+            seconds["cv"] = round(time.time() - t0, 1)
+            # cmd_cv writes <out_dir>/<tag>/; move its two files up into the part directory.
+            written = part_dir / tag
+            pred, sc = probe_paths(part_dir, split)
+            for src in (written / pred.name, written / pred.name.replace(".jsonl", ".meta.json")):
+                os.replace(src, part_dir / src.name)
+            written.rmdir()
+            write_score(self.gold[split], pred, self.probe_ref[split]["base"], self.probe_ref[split]["finetuned"], sc)
+            feature_dir = probe_knowledge.FEATURE_DIR / tag
+            if feature_dir.name.startswith("part-") and feature_dir.exists():
+                shutil.rmtree(feature_dir)
+            gc.collect()
+            if self.device.startswith("cuda"):
+                torch.cuda.empty_cache()
+
+        if self.device.startswith("cuda"):
+            seconds["peak_allocated_gib"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
+            seconds["peak_reserved_gib"] = round(torch.cuda.max_memory_reserved() / 2**30, 2)
+        record = {**info_part, "share": stored / self.total, "commit": self.commit, "limit": self.args.limit,
+                  "seconds": seconds, "load_both_models_seconds": round(self.load_seconds, 1)}
+        (part_dir / "part.json").write_text(json.dumps(record, indent=2) + "\n")
+        print(f"{label}: finished {json.dumps(seconds)}", flush=True)
+        write_summary(self.out, self.args.splits, self.args.probe_split, self.gold, self.mc_ref, self.probe_ref,
+                      self.total)
+
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+
+
+def _meta(pred: Path | str) -> dict:
+    pred = Path(pred)
+    return json.loads(pred.with_name(pred.name.removesuffix(".jsonl") + ".meta.json").read_text())
+
+
+def _sort_key(row: dict):
+    part = row["label"]
+    numbers = [float(x) for x in re.findall(r"\d+(?:\.\d+)?(?:e-?\d+)?", part)]
+    return (KIND_ORDER.index(row["kind"]), -numbers[0] if row["kind"] == "random" else 0, numbers, part)
+
+
+def summary_rows(out: Path, splits: list[str], probe_split: str, gold: dict, mc_ref: dict, probe_ref: dict,
+                 total: int) -> list[dict]:
+    """One row per finished part plus the base and fine-tuned references, scored on the same items."""
+    rows = []
+    for ref, stored in (("base", 0), ("finetuned", total)):
+        row = {"label": ref, "kind": "reference", "stored_numbers": stored, "share": stored / total, "mc": {}}
+        for split in splits:
+            pred = mc_ref[split][ref]
+            masses = [sum(math.exp(v) for v in r["scores"]) for r in evaluate_model.read_jsonl(pred)]
+            row["mc"][split_name(split)] = {"accuracy": score.score(gold[split], pred)["accuracy"],
+                                            "recovery": float(ref == "finetuned"), "recovery_ci95": None,
+                                            "letter_mass_mean": sum(masses) / len(masses)}
+        # The per-layer curve comes from the reference run's own meta (all items, also under --limit).
+        curve = _meta(f"{PROBE_REF[ref]}/{split_name(probe_split)}.probe-{VARIANT}.jsonl")["per_layer_accuracy"]
+        row["probe"] = {"accuracy": score.score(gold[probe_split], probe_ref[probe_split][ref])["accuracy"],
+                        "recovery": float(ref == "finetuned"), "recovery_ci95": None, "per_layer_accuracy": curve}
+        rows.append(row)
+    for record_path in sorted(out.glob("*/part.json")):
+        record = json.loads(record_path.read_text())
+        part_dir = record_path.parent
+        row = {"label": record["label"], "kind": record["kind"], "stored_numbers": record["stored_numbers"],
+               "share": record["share"], "mc": {}}
+        for split in splits:
+            pred, sc = mc_paths(part_dir, split)
+            result, meta = json.loads(sc.read_text()), _meta(pred)
+            row["mc"][split_name(split)] = {"accuracy": result["accuracy"], "recovery": result["recovery"]["value"],
+                                            "recovery_ci95": result["recovery"]["ci95"],
+                                            "letter_mass_mean": meta["letter_mass_mean"]}
+        pred, sc = probe_paths(part_dir, probe_split)
+        result, meta = json.loads(sc.read_text()), _meta(pred)
+        row["probe"] = {"accuracy": result["accuracy"], "recovery": result["recovery"]["value"],
+                        "recovery_ci95": result["recovery"]["ci95"], "per_layer_accuracy": meta["per_layer_accuracy"]}
+        rows.append(row)
+    return sorted(rows, key=_sort_key)
+
+
+def summary_markdown(rows: list[dict], splits: list[str]) -> str:
+    names = [split_name(s) for s in splits]
+
+    def pct(x):
+        return f"{100 * x:.2f}"
+
+    def rec(entry):
+        if entry["recovery_ci95"] is None:
+            return f"{entry['recovery']:.3f}"
+        low, high = entry["recovery_ci95"]
+        return f"{entry['recovery']:.3f} [{low:.3f}, {high:.3f}]"
+
+    header = ["part", "stored numbers", "share of N"]
+    header += [f"{n} MC acc" for n in names] + [f"{n} MC recovery" for n in names]
+    header += [f"{n} mass A-D" for n in names] + ["probe acc", "probe recovery"]
+    lines = ["| " + " | ".join(header) + " |", "|" + " --- |" * len(header)]
+    for row in rows:
+        cells = [row["label"], f"{row['stored_numbers']:,}", f"{row['share']:.4g}"]
+        cells += [pct(row["mc"][n]["accuracy"]) for n in names]
+        cells += [rec(row["mc"][n]) for n in names]
+        cells += [f"{row['mc'][n]['letter_mass_mean']:.3f}" for n in names]
+        cells += [pct(row["probe"]["accuracy"]), rec(row["probe"])]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def write_summary(out: Path, splits, probe_split, gold, mc_ref, probe_ref, total) -> None:
+    rows = summary_rows(out, splits, probe_split, gold, mc_ref, probe_ref, total)
+    _atomic_write(out / "summary.json", json.dumps(rows, indent=2) + "\n")
+    _atomic_write(out / "summary.md", summary_markdown(rows, splits))
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def describe_snapshots(args) -> None:
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    base_model, _ = evaluate_model.load_model(args.base, args.device)
+    result = {"base": args.base, "snapshot_dir": args.snapshot_dir, "snapshots": {}}
+    for name in args.describe_snapshots:
+        path = str(Path(args.snapshot_dir) / name)
+        snapshot, _ = evaluate_model.load_model(path, args.device)
+        result["snapshots"][name] = {"path": path, **describe_difference(base_model, snapshot)}
+        print(f"{name}: {result['snapshots'][name]['changed']:,} entries differ from base", flush=True)
+        del snapshot
+    (out / "snapshot-differences.json").write_text(json.dumps(result, indent=2) + "\n")
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--parts", nargs="+", help="part labels to score, in order")
+    parser.add_argument("--describe-snapshots", nargs="+", help="snapshot names to compare with base (no scoring)")
+    parser.add_argument("--base", default="Qwen/Qwen3-1.7B")
+    parser.add_argument("--ft", default=FT)
+    parser.add_argument("--snapshot-dir", default=SNAPSHOT_DIR)
+    parser.add_argument("--splits", nargs="+", default=SPLITS, help="multiple-choice dev splits")
+    parser.add_argument("--probe-split", default=PROBE_SPLIT)
+    parser.add_argument("--out-dir", default=OUT_DIR)
+    parser.add_argument("--limit", type=int, help="score only the first N items (writes to <out-dir>-limit-N)")
+    parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument("--max-rank", type=int, default=MAX_RANK, help="singular triplets kept per matrix")
+    parser.add_argument("--batch-size", type=int, default=evaluate_model.DEFAULT_BATCH_SIZE["mc"])
+    parser.add_argument("--probe-batch-size", type=int, default=256)
+    parser.add_argument("--probe-max-tokens", type=int, default=64 * 1024)
+    parser.add_argument("--device", default="cuda")
+    args = parser.parse_args(argv)
+    if any("_test" in Path(s).name for s in args.splits + [args.probe_split]):
+        parser.error("graft_parts.py scores dev splits only")
+    if args.limit:
+        args.out_dir = f"{args.out_dir.rstrip('/')}-limit-{args.limit}"
+    if args.describe_snapshots:
+        describe_snapshots(args)
+    if args.parts:
+        for label in args.parts:
+            parse_part(label, args.snapshot_dir)  # fail early on a bad label
+        scorer = Scorer(args)
+        for label in args.parts:
+            scorer.run(label)
+
+
+if __name__ == "__main__":
+    main()

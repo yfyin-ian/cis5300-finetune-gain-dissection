@@ -12,6 +12,20 @@ One run computes the update once and sweeps several budgets. For each budget it 
 
 On one A100, building a graft takes under 2 seconds; scoring it on the three dev sets in both formats takes about 2.5 minutes.
 
+`code/graft_parts.py` grafts parts of the update other than its largest entries and scores each part. A part is built as base + part(update) in fp32 and cast to bf16; wherever a part takes a tensor's whole update, the tensor takes the fine-tuned value itself. The parts:
+
+- `random-<f>`: a uniformly random set of exactly round(f × 1,720,574,976) entries, drawn on the GPU with seed 5300; the chosen entries take the fine-tuned value. `random-<f>-rescaled` uses the same entries and multiplies their update by 1/f, as DARE does (Yu et al. 2024).
+- `blocks`: the whole update inside the transformer blocks; the tied embedding / LM head and the final norm keep their base values. `embedding` is the reverse. The two together give the saved bf16 fine-tuned checkpoint in every entry.
+- `layers-<a>-<b>`: the whole update of blocks a to b (0-indexed, inclusive); everything else keeps its base value.
+- `rank-<r>`: every 2-D matrix in the blocks takes the best rank-r approximation of its update, from an fp32 SVD on the GPU that keeps the top 256 singular triplets and is computed once per process (55 seconds for the 196 matrices); norm weights in the blocks take their whole update, the embedding and final norm keep base values. `rank-rest-<r>` keeps each matrix's update minus that approximation.
+- `minus-<snapshot>`: the fine-tuned weights minus the update of a bf16 snapshot from `checkpoints/2026-12-09-qwen3-1.7b-medmcqa-snapshots/steps/`, over all parameters, e.g. `minus-step-10`.
+
+Each part records its stored numbers: the entry count for random subsets, `blocks`, `embedding` and layer ranges; r × (rows + columns) over the block matrices plus the norm entries for `rank-<r>`; the entry count of the tensors it covers for `rank-rest-<r>` (the blocks) and `minus-*` (all parameters).
+
+Each part is scored in multiple choice on the three dev splits (accuracy and mean probability on A-D, with `evaluate_model.py`'s functions) and with the knowledge probe on `medmcqa_dev` (features extracted as `probe_grafts.py` extracts them, under the tag `part-<label>`, then `probe_knowledge.py cv`; the 7.24 GiB feature cache is deleted after the fit). Recovery against the base and Nov 18 fine-tuned models comes from `score.py`. Results go to `runs/2026-12-13-graft-parts/<label>/`, and after each part `summary.json` and `summary.md` there are rewritten with one row per finished part plus base and fine-tuned rows. A part whose `part.json` exists is skipped, so a stopped run resumes, and two processes can share the directory with different `--parts`. `--limit N` scores the first N items into a separate directory. `--describe-snapshots` counts, for each named snapshot, the bf16 entries that differ from the base model per module type and per layer, and the embedding rows touched.
+
+On one A100 a process holds about 11 GB for the base and fine-tuned models, 1 GB more once the SVDs exist, and peaks at 35 GB of reserved memory while extracting features.
+
 ## 规则
 
 - The test budget is chosen on dev by a rule fixed beforehand: the smallest budget whose multiple-choice recovery on `medmcqa_dev` is at least 0.90, else 1e-1. The choice is written to `selection.json` before any test split is scored.
@@ -32,8 +46,10 @@ On one A100, building a graft takes under 2 seconds; scoring it on the three dev
 - code/graft.py: weight_delta, eligible_deltas, kth_largest_bits, magnitude_threshold, graft_masks, apply_graft, graft_breakdown, main
 - code/learn_graft_mask.py: soft_mask, rounded_mask, base_mask, MaskLearner, save_mask, load_mask, main
 - code/finetune.py: letter_loss
+- code/graft_parts.py: parse_part, random_indices, RandomSubset, SVDCache, part_values, build_part, stored_numbers, describe_difference, Scorer, summary_rows, write_summary, main
 
 ## 测试
 
 - tests/test_graft.py
 - tests/test_learn_graft_mask.py
+- tests/test_graft_parts.py
