@@ -26,18 +26,18 @@ Next: data split, comparison script and run script on CPU; the GPU fine-tune wai
 
 ## Lane: separating format from knowledge in the update
 
-Updated: 2026-12-13 05:10 (America/New_York)
+Updated: 2026-12-13 14:55 (America/New_York)
 
-Doing: round 1 is running on GPU 0 in two detached workers (about 34 GB together) until about 07:30. `code/graft_parts.py` grafts 38 parts of the Nov 18 update other than its largest entries: random subsets with and without rescaling, the top singular directions of each block matrix and what is left without them, ranges of layers, and the final update minus an early snapshot's update. Each part is scored on the three dev splits in multiple choice (accuracy and probability on A-D) and with the knowledge probe on `medmcqa_dev`; results collect in `runs/2026-12-13-graft-parts/summary.md`.
+Doing: two detached processes on GPU 0, about 40 GB together. `runs/2026-12-13-graft-parts/round-2-worker.sh` scores round 2's 24 parts (update scaled by alpha, attention or MLP of layers 0-15, layers 0-15 minus beta times layers 19-27, smaller layer ranges and unions, rank 1 in the late layers) on the three dev splits, the 10,000-item non-medical sample and the probe. `slot-2-worker.sh` runs `code/remove_letter_mass_shift.py`, scores its two halves (`checkpoint-` and `minus-without-letter-mass-shift`), then scores round 1's 38 parts on the non-medical sample alone. Results collect in `runs/2026-12-13-graft-parts/summary.md`; `.done` files mark the end of each script.
 
 Files this lane edits:
-- code/graft_parts.py, tests/test_graft_parts.py, docs/requirements/grafting.md
+- code/graft_parts.py, tests/test_graft_parts.py, code/remove_letter_mass_shift.py, tests/test_remove_letter_mass_shift.py, docs/requirements/grafting.md
 - research/minimal-weight-subset/README.md and experiments/2026-12-13-grafting-directions-layers-early-steps/
-- runs/2026-12-13-graft-parts/, /tmp/knowledge-probe-features/part-*
+- runs/2026-12-13-graft-parts/, checkpoints/2026-12-13-nov18-without-letter-mass-shift/, /tmp/knowledge-probe-features/part-*
 
-Runs only, no edits: code/graft.py, code/evaluate_model.py, code/probe_knowledge.py, code/probe_grafts.py, code/score.py.
+Runs only, no edits: code/graft.py, code/evaluate_model.py, code/probe_knowledge.py, code/probe_grafts.py, code/score.py, code/learn_graft_mask.py, code/finetune.py.
 
-Next: read round 1, write its experiment README, then choose round 2 from what separates the probe gain from the probability on A-D.
+Next: write up round 2 and the letter-mass removal in their own experiment README once both scripts finish.
 
 ## Messages
 
