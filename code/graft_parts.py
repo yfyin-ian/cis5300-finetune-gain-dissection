@@ -30,8 +30,27 @@ model is scored in. Part labels (they name the output directories):
                          rank-r approximation
   minus-<name>           all of delta minus (theta_ckpt - theta_base), i.e.
                          theta = theta_ft - (theta_ckpt - theta_base), over all
-                         parameters; <name> is a directory under --snapshot-dir
+                         parameters; <name> is given a path with --checkpoint
+                         name=path, else it is a directory under --snapshot-dir
                          (e.g. minus-step-10)
+  checkpoint-<name>      the checkpoint itself (its part is theta_ckpt -
+                         theta_base); with minus-<name> it scores both halves
+                         of a two-way split of delta
+  scale-<alpha>          theta_base + alpha * delta over all parameters
+                         (scale-1 is the fine-tuned model, scale-0 the base)
+  layers-<a>-<b>-attention / layers-<a>-<b>-mlp
+                         only the self_attn.* (including q_norm, k_norm) or
+                         only the mlp.* tensors of blocks a..b take delta; the
+                         blocks' layer norms keep base values
+  layers-<a>-<b>-rank-<r>
+                         the 2-D matrices of blocks a..b take the best rank-r
+                         approximation of their delta, the 1-D tensors of those
+                         blocks their full delta, everything else base
+  layers-<a>-<b>+layers-<c>-<d>[+...]
+                         the union of disjoint layer ranges
+  layers-<a>-<b>-minus-<beta>x-layers-<c>-<d>
+                         theta_base + delta[a..b] - beta * delta[c..d], for
+                         disjoint ranges
 
 Wherever a part takes the full delta of a tensor, the tensor takes the
 fine-tuned value itself, so blocks + embedding together give the saved bf16
@@ -49,12 +68,16 @@ Singular value decompositions are computed once per process, the first time a
 rank part needs them, and keep the top --max-rank (256) triplets per matrix.
 
 Stored numbers of a part (how many numbers describe it): the entry count for
-random subsets, blocks, embedding and layer ranges; r * (rows + cols) summed
-over the block matrices plus the 1-D block entries for rank-r; the entry count
-of the tensors the part covers for rank-rest-r (the blocks) and minus-* (all N).
+random subsets, blocks, embedding and layer ranges (also attention / mlp
+only, unions, and both ranges of a minus-beta part); r * (rows + cols) summed
+over the block matrices plus the 1-D block entries for rank-r (over the range
+for layers-a-b-rank-r); the entry count of the tensors the part covers for
+rank-rest-r (the blocks) and minus-*, checkpoint-* and scale-* (all N).
 
 Scoring, for each part (dev splits only):
-  - multiple choice on --splits with evaluate_model.predict and
+  - multiple choice on --splits and on each --extra-mc SPLIT BASE_PRED FT_PRED
+    (a split outside the three default dev splits, with the base and
+    fine-tuned models' predictions on it) with evaluate_model.predict and
     write_predictions: <label>/<split>.mc.jsonl and .mc.meta.json (accuracy,
     letter_mass_mean);
   - knowledge probe on --probe-split: features under the tag part-<label>,
@@ -64,9 +87,17 @@ Scoring, for each part (dev splits only):
     feature cache directory is deleted afterwards;
   - score.py recovery against the base and fine-tuned reference predictions:
     <label>/<split>.mc.score.json and <label>/<split>.probe-plain.score.json.
-  <label>/part.json is written last; a part with it is skipped. After each part
-  summary.json and summary.md in the run directory are rewritten from every
-  finished part.
+  --probe-split none skips the probe.
+  <label>/part.json is written last; a part whose part.json and requested
+  outputs all exist is skipped, and a finished part asked for a split it lacks
+  is scored on that split only. Every process merges its splits and reference
+  files into references.json in the run directory; after each part
+  summary.json and summary.md there are rewritten from every finished part
+  over every split in references.json ("-" where a part lacks a split).
+
+--write-sample SRC N OUT writes random.Random(--seed).sample of N items of
+SRC, sorted by id (runs/2026-12-13-graft-parts/aux_mc_sample_10000.jsonl is
+--write-sample data/splits/aux_mc_train.jsonl 10000 ...).
 
 --limit N scores only the first N items of each split and writes to
 <out-dir>-limit-N, with the gold and reference files cut to the same items.
@@ -118,7 +149,9 @@ PROBE_REF = {"base": "runs/2026-12-09-knowledge-probe/base", "finetuned": "runs/
 VARIANT = "plain"
 SEED = 5300
 MAX_RANK = 256
-KIND_ORDER = ["reference", "random", "blocks", "embedding", "rank", "rank-rest", "layers", "minus"]
+KIND_ORDER = ["reference", "random", "scale", "blocks", "embedding", "rank", "rank-rest", "layers", "layers-union",
+              "layers-module", "layers-rank", "layers-minus", "minus", "checkpoint"]
+REGISTRY = "references.json"
 
 
 # ---------------------------------------------------------------------------
@@ -129,27 +162,62 @@ KIND_ORDER = ["reference", "random", "blocks", "embedding", "rank", "rank-rest",
 @dataclass(frozen=True)
 class Part:
     label: str
-    kind: str  # random, blocks, embedding, layers, rank, rank-rest, minus
+    kind: str  # one of KIND_ORDER except "reference"
     fraction: float | None = None
     rescaled: bool = False
     first: int | None = None
     last: int | None = None
     rank: int | None = None
     checkpoint: str | None = None
+    scale: float | None = None  # scale-<alpha>: alpha; layers-minus: beta
+    ranges: tuple[tuple[int, int], ...] | None = None  # layer unions
+    module: str | None = None  # layers-module: "self_attn" or "mlp"
+    minus_first: int | None = None
+    minus_last: int | None = None
 
 
+_NUMBER = r"[0-9.eE+-]+?"
+_RANGE = r"layers-(?P<a>\d+)-(?P<b>\d+)"
 _PATTERNS = [
-    (re.compile(r"random-(?P<f>[0-9.eE+-]+?)(?P<rescaled>-rescaled)?"), "random"),
+    (re.compile(rf"random-(?P<f>{_NUMBER})(?P<rescaled>-rescaled)?"), "random"),
+    (re.compile(rf"scale-(?P<alpha>{_NUMBER})"), "scale"),
     (re.compile(r"blocks"), "blocks"),
     (re.compile(r"embedding"), "embedding"),
-    (re.compile(r"layers-(?P<a>\d+)-(?P<b>\d+)"), "layers"),
+    (re.compile(_RANGE), "layers"),
+    (re.compile(r"layers-\d+-\d+(?:\+layers-\d+-\d+)+"), "layers-union"),
+    (re.compile(rf"{_RANGE}-(?P<module>attention|mlp)"), "layers-module"),
+    (re.compile(rf"{_RANGE}-rank-(?P<r>\d+)"), "layers-rank"),
+    (re.compile(rf"{_RANGE}-minus-(?P<beta>{_NUMBER})x-layers-(?P<c>\d+)-(?P<d>\d+)"), "layers-minus"),
     (re.compile(r"rank-rest-(?P<r>\d+)"), "rank-rest"),
     (re.compile(r"rank-(?P<r>\d+)"), "rank"),
+    (re.compile(r"checkpoint-(?P<name>.+)"), "checkpoint"),
     (re.compile(r"minus-(?P<name>.+)"), "minus"),
 ]
+MODULES = {"attention": "self_attn", "mlp": "mlp"}
 
 
-def parse_part(label: str, snapshot_dir: str = SNAPSHOT_DIR) -> Part:
+def _layer_range(label: str, a: str, b: str) -> tuple[int, int]:
+    first, last = int(a), int(b)
+    if first > last:
+        raise ValueError(f"{label}: first layer after last")
+    return first, last
+
+
+def _disjoint(label: str, ranges) -> None:
+    ordered = sorted(ranges)
+    for (_, last), (first, _) in zip(ordered, ordered[1:]):
+        if first <= last:
+            raise ValueError(f"{label}: layer ranges overlap")
+
+
+def checkpoint_path(name: str, snapshot_dir: str = SNAPSHOT_DIR, checkpoints: dict[str, str] | None = None) -> str:
+    """A checkpoint's path: from the --checkpoint name=path mapping, else <snapshot_dir>/<name>."""
+    if checkpoints and name in checkpoints:
+        return checkpoints[name]
+    return str(Path(snapshot_dir) / name)
+
+
+def parse_part(label: str, snapshot_dir: str = SNAPSHOT_DIR, checkpoints: dict[str, str] | None = None) -> Part:
     for pattern, kind in _PATTERNS:
         match = pattern.fullmatch(label)
         if not match:
@@ -161,15 +229,32 @@ def parse_part(label: str, snapshot_dir: str = SNAPSHOT_DIR) -> Part:
             if match["rescaled"] and fraction == 0:
                 raise ValueError(f"{label}: cannot rescale by 1/0")
             return Part(label, kind, fraction=fraction, rescaled=bool(match["rescaled"]))
+        if kind == "scale":
+            return Part(label, kind, scale=float(match["alpha"]))
         if kind == "layers":
-            first, last = int(match["a"]), int(match["b"])
-            if first > last:
-                raise ValueError(f"{label}: first layer after last")
+            first, last = _layer_range(label, match["a"], match["b"])
             return Part(label, kind, first=first, last=last)
+        if kind == "layers-union":
+            ranges = tuple(_layer_range(label, *piece.removeprefix("layers-").split("-"))
+                           for piece in label.split("+"))
+            _disjoint(label, ranges)
+            return Part(label, kind, ranges=ranges)
+        if kind == "layers-module":
+            first, last = _layer_range(label, match["a"], match["b"])
+            return Part(label, kind, first=first, last=last, module=MODULES[match["module"]])
+        if kind == "layers-rank":
+            first, last = _layer_range(label, match["a"], match["b"])
+            return Part(label, kind, first=first, last=last, rank=int(match["r"]))
+        if kind == "layers-minus":
+            first, last = _layer_range(label, match["a"], match["b"])
+            minus_first, minus_last = _layer_range(label, match["c"], match["d"])
+            _disjoint(label, [(first, last), (minus_first, minus_last)])
+            return Part(label, kind, first=first, last=last, scale=float(match["beta"]),
+                        minus_first=minus_first, minus_last=minus_last)
         if kind in ("rank", "rank-rest"):
             return Part(label, kind, rank=int(match["r"]))
-        if kind == "minus":
-            return Part(label, kind, checkpoint=str(Path(snapshot_dir) / match["name"]))
+        if kind in ("minus", "checkpoint"):
+            return Part(label, kind, checkpoint=checkpoint_path(match["name"], snapshot_dir, checkpoints))
         return Part(label, kind)
     raise ValueError(f"unknown part label {label!r}")
 
@@ -181,6 +266,24 @@ def is_block(name: str) -> bool:
 def in_layers(name: str, first: int, last: int) -> bool:
     layer = graft.layer_index(name)
     return is_block(name) and layer != "none" and first <= int(layer) <= last
+
+
+def in_module(name: str, module: str) -> bool:
+    """Whether a block parameter belongs to the block's self_attn.* or mlp.* submodule."""
+    return f".{module}." in name
+
+
+def covered(part: Part, name: str) -> bool:
+    """Whether a part of a layer kind changes the parameter at all."""
+    if part.kind in ("layers", "layers-rank"):
+        return in_layers(name, part.first, part.last)
+    if part.kind == "layers-union":
+        return any(in_layers(name, a, b) for a, b in part.ranges)
+    if part.kind == "layers-module":
+        return in_layers(name, part.first, part.last) and in_module(name, part.module)
+    if part.kind == "layers-minus":
+        return in_layers(name, part.first, part.last) or in_layers(name, part.minus_first, part.minus_last)
+    raise ValueError(part.kind)
 
 
 def random_k(total: int, fraction: float) -> int:
@@ -265,7 +368,7 @@ def part_values(part: Part, base_model, ft_model, svd: SVDCache | None = None, c
     if base.keys() != ft.keys():
         raise ValueError("base and fine-tuned parameter names differ")
     ckpt = dict(ckpt_model.named_parameters()) if ckpt_model is not None else None
-    if part.kind == "minus" and ckpt is None:
+    if part.kind in ("minus", "checkpoint") and ckpt is None:
         raise ValueError(f"{part.label} needs ckpt_model")
     subset = None
     if part.kind == "random":
@@ -288,9 +391,28 @@ def part_values(part: Part, base_model, ft_model, svd: SVDCache | None = None, c
         elif part.kind == "embedding":
             if not is_block(name):
                 yield name, f
-        elif part.kind == "layers":
+        elif part.kind == "scale":
+            if part.scale == 1:
+                yield name, f
+            elif part.scale != 0:
+                yield name, b + part.scale * (f - b)
+        elif part.kind in ("layers", "layers-union", "layers-module"):
+            if covered(part, name):
+                yield name, f
+        elif part.kind == "layers-rank":
+            if not covered(part, name):
+                continue
+            if p.dim() != 2:
+                yield name, f
+                continue
+            yield name, b + svd.low_rank(name, f - b, part.rank)
+        elif part.kind == "layers-minus":
             if in_layers(name, part.first, part.last):
                 yield name, f
+            elif in_layers(name, part.minus_first, part.minus_last) and part.scale != 0:
+                yield name, b - part.scale * (f - b)
+        elif part.kind == "checkpoint":
+            yield name, ckpt[name].detach().to(device=device, dtype=torch.float32)
         elif part.kind in ("rank", "rank-rest"):
             if not is_block(name):
                 continue
@@ -325,14 +447,17 @@ def stored_numbers(part: Part, base_model) -> int:
         return sum(p.numel() for n, p in params.items() if is_block(n))
     if part.kind == "embedding":
         return sum(p.numel() for n, p in params.items() if not is_block(n))
-    if part.kind == "layers":
-        return sum(p.numel() for n, p in params.items() if in_layers(n, part.first, part.last))
+    if part.kind in ("layers", "layers-union", "layers-module", "layers-minus"):
+        return sum(p.numel() for n, p in params.items() if covered(part, n))
     if part.kind == "rank":
         return sum((part.rank * sum(p.shape) if p.dim() == 2 else p.numel())
                    for n, p in params.items() if is_block(n))
+    if part.kind == "layers-rank":
+        return sum((part.rank * sum(p.shape) if p.dim() == 2 else p.numel())
+                   for n, p in params.items() if covered(part, n))
     if part.kind == "rank-rest":
         return sum(p.numel() for n, p in params.items() if is_block(n))
-    if part.kind == "minus":
+    if part.kind in ("minus", "checkpoint", "scale"):
         return sum(p.numel() for p in params.values())
     raise ValueError(part.kind)
 
@@ -418,9 +543,16 @@ class Scorer:
         self.device = args.device
         self.out = Path(args.out_dir)
         self.out.mkdir(parents=True, exist_ok=True)
-        self.items = {s: evaluate_model.read_jsonl(s)[: args.limit] for s in sorted(set(args.splits + [args.probe_split]))}
+        self.checkpoints = dict(args.checkpoint or {})
+        extra = {split: {"base": base, "finetuned": ft} for split, base, ft in (args.extra_mc or [])}
+        self.mc_splits = list(args.splits) + [s for s in extra if s not in args.splits]
+        self.probe_split = None if args.probe_split == "none" else args.probe_split
+        needed = set(self.mc_splits) | ({self.probe_split} if self.probe_split else set())
+        self.items = {s: evaluate_model.read_jsonl(s)[: args.limit] for s in sorted(needed)}
         self.gold, self.mc_ref, self.probe_ref = {}, {}, {}
-        self._reference_files()
+        self._reference_files(extra)
+        self.registry = update_registry(self.out, self.mc_splits, self.probe_split, self.gold, self.mc_ref,
+                                        self.probe_ref)
         t0 = time.time()
         self.base_model, self.tokenizer = evaluate_model.load_model(args.base, self.device)
         self.ft_model = graft.load_ft(args.ft, self.device)
@@ -430,37 +562,47 @@ class Scorer:
         self.commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         print(f"loaded base and ft in {self.load_seconds:.0f}s; N = {self.total:,}", flush=True)
 
-    def _reference_files(self):
-        """Gold and reference prediction paths; with --limit, copies cut to the scored items."""
+    def _reference_files(self, extra: dict[str, dict[str, str]]):
+        """Gold and reference prediction paths; with --limit, copies cut to the scored items.
+
+        The three default dev splits take their references from MC_REF and
+        PROBE_REF; an --extra-mc split takes the two prediction files given with it.
+        """
         for split, items in self.items.items():
             name = split_name(split)
-            mc = {k: f"{v}/{name}.mc.jsonl" for k, v in MC_REF.items()}
+            mc = extra.get(split) or {k: f"{v}/{name}.mc.jsonl" for k, v in MC_REF.items()}
             probe = {k: f"{v}/{name}.probe-{VARIANT}.jsonl" for k, v in PROBE_REF.items()}
             gold = split
             if self.args.limit:
                 ids = [item["id"] for item in items]
                 ref = self.out / "references"
                 gold = str(subset_jsonl(split, ref / f"{name}.jsonl", ids))
-                mc = {k: str(subset_jsonl(v, ref / k / Path(v).name, ids)) for k, v in mc.items()}
-                if split == self.args.probe_split:
+                if split in self.mc_splits:
+                    mc = {k: str(subset_jsonl(v, ref / k / Path(v).name, ids)) for k, v in mc.items()}
+                if split == self.probe_split:
                     probe = {k: str(subset_jsonl(v, ref / k / Path(v).name, ids)) for k, v in probe.items()}
-            self.gold[split], self.mc_ref[split], self.probe_ref[split] = gold, mc, probe
+            self.gold[split] = gold
+            if split in self.mc_splits:
+                self.mc_ref[split] = mc
+            if split == self.probe_split:
+                self.probe_ref[split] = probe
 
     def tag(self, label: str) -> str:
         return f"part-{label}" + (f"-limit-{self.args.limit}" if self.args.limit else "")
 
     def run(self, label: str) -> None:
-        part = parse_part(label, self.args.snapshot_dir)
+        part = parse_part(label, self.args.snapshot_dir, self.checkpoints)
         part_dir = self.out / label
-        if (part_dir / "part.json").exists():
+        need_mc = [s for s in self.mc_splits if not mc_done(part_dir, s)]
+        need_probe = bool(self.probe_split) and not probe_done(part_dir, self.probe_split)
+        record_path = part_dir / "part.json"
+        if record_path.exists() and not need_mc and not need_probe:
             print(f"{label}: done, skipped", flush=True)
             return
         part_dir.mkdir(parents=True, exist_ok=True)
         if self.device.startswith("cuda"):
             torch.cuda.reset_peak_memory_stats()
         seconds = {}
-        need_mc = [s for s in self.args.splits if not mc_done(part_dir, s)]
-        need_probe = not probe_done(part_dir, self.args.probe_split)
 
         stored = stored_numbers(part, self.base_model)
         info_part = {"label": label, "kind": part.kind, "base": self.args.base, "ft": self.args.ft,
@@ -472,7 +614,7 @@ class Scorer:
 
         if need_mc or need_probe:
             t0 = time.time()
-            ckpt = graft.load_ft(part.checkpoint, self.device) if part.kind == "minus" else None
+            ckpt = graft.load_ft(part.checkpoint, self.device) if part.kind in ("minus", "checkpoint") else None
             svd_before = self.svd.seconds
             model = build_part(part, self.base_model, self.ft_model, self.svd, ckpt, self.args.seed)
             del ckpt
@@ -497,7 +639,7 @@ class Scorer:
                 evaluate_model.write_predictions(pred, items, rows, info, {**extra, "part": info_part})
                 write_score(self.gold[split], pred, self.mc_ref[split]["base"], self.mc_ref[split]["finetuned"], sc)
             if need_probe:
-                split = self.args.probe_split
+                split = self.probe_split
                 tag = self.tag(label)
                 info = {"model": model_name, "load_seconds": seconds["build"], "graft": info_part}
                 npy, shape, ex_seconds = probe_grafts.extract_graft(
@@ -513,7 +655,7 @@ class Scorer:
                 torch.cuda.empty_cache()
 
         if need_probe:
-            split = self.args.probe_split
+            split = self.probe_split
             tag = self.tag(label)
             t0 = time.time()
             probe_knowledge.cmd_cv(argparse.Namespace(
@@ -537,12 +679,16 @@ class Scorer:
         if self.device.startswith("cuda"):
             seconds["peak_allocated_gib"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
             seconds["peak_reserved_gib"] = round(torch.cuda.max_memory_reserved() / 2**30, 2)
-        record = {**info_part, "share": stored / self.total, "commit": self.commit, "limit": self.args.limit,
-                  "seconds": seconds, "load_both_models_seconds": round(self.load_seconds, 1)}
-        (part_dir / "part.json").write_text(json.dumps(record, indent=2) + "\n")
+        if record_path.exists():
+            # A finished part scored on a split added later: keep its record, note the later run.
+            record = json.loads(record_path.read_text())
+            record.setdefault("later_runs", []).append({"commit": self.commit, "seconds": seconds})
+        else:
+            record = {**info_part, "share": stored / self.total, "commit": self.commit, "limit": self.args.limit,
+                      "seconds": seconds, "load_both_models_seconds": round(self.load_seconds, 1)}
+        _atomic_write(record_path, json.dumps(record, indent=2) + "\n")
         print(f"{label}: finished {json.dumps(seconds)}", flush=True)
-        write_summary(self.out, self.args.splits, self.args.probe_split, self.gold, self.mc_ref, self.probe_ref,
-                      self.total)
+        write_summary(self.out, self.total)
 
 
 # ---------------------------------------------------------------------------
@@ -561,53 +707,85 @@ def _sort_key(row: dict):
     return (KIND_ORDER.index(row["kind"]), -numbers[0] if row["kind"] == "random" else 0, numbers, part)
 
 
-def summary_rows(out: Path, splits: list[str], probe_split: str, gold: dict, mc_ref: dict, probe_ref: dict,
-                 total: int) -> list[dict]:
-    """One row per finished part plus the base and fine-tuned references, scored on the same items."""
+def update_registry(out: Path, mc_splits: list[str], probe_split: str | None, gold: dict, mc_ref: dict,
+                    probe_ref: dict) -> dict:
+    """Merge this process's splits and reference files into <out>/references.json and return it.
+
+    The summary shows every split in the registry, so processes scoring
+    different splits into one run directory share one summary.
+    """
+    path = out / REGISTRY
+    registry = json.loads(path.read_text()) if path.exists() else {"mc": {}, "probe": {}}
+    for split in mc_splits:
+        registry["mc"][split] = {"gold": gold[split], **mc_ref[split]}
+    if probe_split:
+        registry["probe"][probe_split] = {"gold": gold[probe_split], **probe_ref[probe_split]}
+    _atomic_write(path, json.dumps(registry, indent=2) + "\n")
+    return registry
+
+
+def summary_rows(out: Path, registry: dict, total: int) -> list[dict]:
+    """One row per finished part plus the base and fine-tuned references, scored on the same items.
+
+    A split or the probe that a part was not scored on is None in its row.
+    """
+    mc_splits, probe_splits = registry["mc"], registry["probe"]
     rows = []
     for ref, stored in (("base", 0), ("finetuned", total)):
-        row = {"label": ref, "kind": "reference", "stored_numbers": stored, "share": stored / total, "mc": {}}
-        for split in splits:
-            pred = mc_ref[split][ref]
+        row = {"label": ref, "kind": "reference", "stored_numbers": stored, "share": stored / total, "mc": {},
+               "probe": None}
+        for split, files in mc_splits.items():
+            pred = files[ref]
             masses = [sum(math.exp(v) for v in r["scores"]) for r in evaluate_model.read_jsonl(pred)]
-            row["mc"][split_name(split)] = {"accuracy": score.score(gold[split], pred)["accuracy"],
+            row["mc"][split_name(split)] = {"accuracy": score.score(files["gold"], pred)["accuracy"],
                                             "recovery": float(ref == "finetuned"), "recovery_ci95": None,
                                             "letter_mass_mean": sum(masses) / len(masses)}
-        # The per-layer curve comes from the reference run's own meta (all items, also under --limit).
-        curve = _meta(f"{PROBE_REF[ref]}/{split_name(probe_split)}.probe-{VARIANT}.jsonl")["per_layer_accuracy"]
-        row["probe"] = {"accuracy": score.score(gold[probe_split], probe_ref[probe_split][ref])["accuracy"],
-                        "recovery": float(ref == "finetuned"), "recovery_ci95": None, "per_layer_accuracy": curve}
+        for split, files in probe_splits.items():
+            # The per-layer curve comes from the reference run's own meta (all items, also under --limit).
+            curve = _meta(f"{PROBE_REF[ref]}/{split_name(split)}.probe-{VARIANT}.jsonl")["per_layer_accuracy"]
+            row["probe"] = {"accuracy": score.score(files["gold"], files[ref])["accuracy"],
+                            "recovery": float(ref == "finetuned"), "recovery_ci95": None, "per_layer_accuracy": curve}
         rows.append(row)
     for record_path in sorted(out.glob("*/part.json")):
         record = json.loads(record_path.read_text())
         part_dir = record_path.parent
         row = {"label": record["label"], "kind": record["kind"], "stored_numbers": record["stored_numbers"],
-               "share": record["share"], "mc": {}}
-        for split in splits:
+               "share": record["share"], "mc": {}, "probe": None}
+        for split in mc_splits:
             pred, sc = mc_paths(part_dir, split)
+            if not mc_done(part_dir, split):
+                row["mc"][split_name(split)] = None
+                continue
             result, meta = json.loads(sc.read_text()), _meta(pred)
             row["mc"][split_name(split)] = {"accuracy": result["accuracy"], "recovery": result["recovery"]["value"],
                                             "recovery_ci95": result["recovery"]["ci95"],
                                             "letter_mass_mean": meta["letter_mass_mean"]}
-        pred, sc = probe_paths(part_dir, probe_split)
-        result, meta = json.loads(sc.read_text()), _meta(pred)
-        row["probe"] = {"accuracy": result["accuracy"], "recovery": result["recovery"]["value"],
-                        "recovery_ci95": result["recovery"]["ci95"], "per_layer_accuracy": meta["per_layer_accuracy"]}
+        for split in probe_splits:
+            if not probe_done(part_dir, split):
+                continue
+            pred, sc = probe_paths(part_dir, split)
+            result, meta = json.loads(sc.read_text()), _meta(pred)
+            row["probe"] = {"accuracy": result["accuracy"], "recovery": result["recovery"]["value"],
+                            "recovery_ci95": result["recovery"]["ci95"],
+                            "per_layer_accuracy": meta["per_layer_accuracy"]}
         rows.append(row)
     return sorted(rows, key=_sort_key)
 
 
-def summary_markdown(rows: list[dict], splits: list[str]) -> str:
-    names = [split_name(s) for s in splits]
-
-    def pct(x):
-        return f"{100 * x:.2f}"
+def summary_markdown(rows: list[dict], names: list[str]) -> str:
+    def pct(entry, key="accuracy"):
+        return "-" if entry is None else f"{100 * entry[key]:.2f}"
 
     def rec(entry):
+        if entry is None:
+            return "-"
         if entry["recovery_ci95"] is None:
             return f"{entry['recovery']:.3f}"
         low, high = entry["recovery_ci95"]
         return f"{entry['recovery']:.3f} [{low:.3f}, {high:.3f}]"
+
+    def mass(entry):
+        return "-" if entry is None else f"{entry['letter_mass_mean']:.3f}"
 
     header = ["part", "stored numbers", "share of N"]
     header += [f"{n} MC acc" for n in names] + [f"{n} MC recovery" for n in names]
@@ -615,10 +793,10 @@ def summary_markdown(rows: list[dict], splits: list[str]) -> str:
     lines = ["| " + " | ".join(header) + " |", "|" + " --- |" * len(header)]
     for row in rows:
         cells = [row["label"], f"{row['stored_numbers']:,}", f"{row['share']:.4g}"]
-        cells += [pct(row["mc"][n]["accuracy"]) for n in names]
+        cells += [pct(row["mc"][n]) for n in names]
         cells += [rec(row["mc"][n]) for n in names]
-        cells += [f"{row['mc'][n]['letter_mass_mean']:.3f}" for n in names]
-        cells += [pct(row["probe"]["accuracy"]), rec(row["probe"])]
+        cells += [mass(row["mc"][n]) for n in names]
+        cells += [pct(row["probe"]), rec(row["probe"])]
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
 
@@ -629,10 +807,14 @@ def _atomic_write(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def write_summary(out: Path, splits, probe_split, gold, mc_ref, probe_ref, total) -> None:
-    rows = summary_rows(out, splits, probe_split, gold, mc_ref, probe_ref, total)
+def write_summary(out: Path, total: int) -> None:
+    registry = json.loads((out / REGISTRY).read_text())
+    # The default dev splits first, in their usual order, then any extra split.
+    order = sorted(registry["mc"], key=lambda s: (SPLITS.index(s) if s in SPLITS else len(SPLITS)))
+    registry["mc"] = {s: registry["mc"][s] for s in order}
+    rows = summary_rows(out, registry, total)
     _atomic_write(out / "summary.json", json.dumps(rows, indent=2) + "\n")
-    _atomic_write(out / "summary.md", summary_markdown(rows, splits))
+    _atomic_write(out / "summary.md", summary_markdown(rows, [split_name(s) for s in order]))
 
 
 # ---------------------------------------------------------------------------
@@ -654,15 +836,36 @@ def describe_snapshots(args) -> None:
     (out / "snapshot-differences.json").write_text(json.dumps(result, indent=2) + "\n")
 
 
+def sample_items(src: str | Path, n: int, seed: int = SEED) -> list[dict]:
+    """A seeded random sample of n items of a JSONL split (random.Random(seed).sample), sorted by id."""
+    import random
+
+    rows = evaluate_model.read_jsonl(src)
+    return sorted(random.Random(seed).sample(rows, n), key=lambda row: row["id"])
+
+
+def name_path(text: str) -> tuple[str, str]:
+    name, sep, path = text.partition("=")
+    if not sep or not name or not path:
+        raise argparse.ArgumentTypeError(f"expected name=path, got {text!r}")
+    return name, path
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--parts", nargs="+", help="part labels to score, in order")
     parser.add_argument("--describe-snapshots", nargs="+", help="snapshot names to compare with base (no scoring)")
+    parser.add_argument("--write-sample", nargs=3, metavar=("SRC", "N", "OUT"),
+                        help="write a seeded (--seed) random sample of N items of SRC, sorted by id, to OUT")
     parser.add_argument("--base", default="Qwen/Qwen3-1.7B")
     parser.add_argument("--ft", default=FT)
     parser.add_argument("--snapshot-dir", default=SNAPSHOT_DIR)
-    parser.add_argument("--splits", nargs="+", default=SPLITS, help="multiple-choice dev splits")
-    parser.add_argument("--probe-split", default=PROBE_SPLIT)
+    parser.add_argument("--checkpoint", type=name_path, action="append", metavar="NAME=PATH",
+                        help="path of the model that minus-NAME and checkpoint-NAME use (default <snapshot-dir>/NAME)")
+    parser.add_argument("--splits", nargs="*", default=SPLITS, help="multiple-choice dev splits (none: --extra-mc only)")
+    parser.add_argument("--extra-mc", nargs=3, action="append", metavar=("SPLIT", "BASE_PRED", "FT_PRED"),
+                        help="one more multiple-choice split, with the base and fine-tuned models' predictions on it")
+    parser.add_argument("--probe-split", default=PROBE_SPLIT, help='"none" skips the knowledge probe')
     parser.add_argument("--out-dir", default=OUT_DIR)
     parser.add_argument("--limit", type=int, help="score only the first N items (writes to <out-dir>-limit-N)")
     parser.add_argument("--seed", type=int, default=SEED)
@@ -672,15 +875,22 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--probe-max-tokens", type=int, default=64 * 1024)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args(argv)
-    if any("_test" in Path(s).name for s in args.splits + [args.probe_split]):
+    scored = args.splits + [e[0] for e in args.extra_mc or []] + [args.probe_split]
+    if any("_test" in Path(s).name for s in scored):
         parser.error("graft_parts.py scores dev splits only")
+    if args.write_sample:
+        src, n, out = args.write_sample
+        rows = sample_items(src, int(n), args.seed)
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_text("".join(json.dumps(row) + "\n" for row in rows))
+        print(f"wrote {len(rows)} items of {src} to {out}", flush=True)
     if args.limit:
         args.out_dir = f"{args.out_dir.rstrip('/')}-limit-{args.limit}"
     if args.describe_snapshots:
         describe_snapshots(args)
     if args.parts:
         for label in args.parts:
-            parse_part(label, args.snapshot_dir)  # fail early on a bad label
+            parse_part(label, args.snapshot_dir, dict(args.checkpoint or {}))  # fail early on a bad label
         scorer = Scorer(args)
         for label in args.parts:
             scorer.run(label)

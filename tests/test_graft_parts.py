@@ -188,3 +188,142 @@ def test_snapshot_description_counts_changed_entries_and_rows(pair):
     assert report["by_layer"]["1"]["changed"] == 4 and report["by_layer"]["0"]["changed"] == 0
     assert report["embedding"]["rows_touched"] == 2
     json.dumps(report)
+
+
+def norm_names(model):
+    return {n for n in params(model) if n.endswith("layernorm.weight")}
+
+
+def test_parse_new_part_labels(pair):
+    parse = graft_parts.parse_part
+    assert parse("scale-0.5").kind == "scale" and parse("scale-0.5").scale == 0.5
+    assert parse("scale-1e-2").scale == 0.01
+    attention = parse("layers-0-15-attention")
+    assert (attention.kind, attention.module, attention.first, attention.last) == ("layers-module", "self_attn", 0, 15)
+    assert parse("layers-0-15-mlp").module == "mlp"
+    low = parse("layers-19-27-rank-1")
+    assert (low.kind, low.first, low.last, low.rank) == ("layers-rank", 19, 27, 1)
+    union = parse("layers-0-3+layers-8-15")
+    assert union.kind == "layers-union" and union.ranges == ((0, 3), (8, 15))
+    minus = parse("layers-0-15-minus-3x-layers-19-27")
+    assert (minus.kind, minus.first, minus.last, minus.scale, minus.minus_first, minus.minus_last) == \
+        ("layers-minus", 0, 15, 3.0, 19, 27)
+    assert parse("layers-0-15-minus-0.5x-layers-19-27").scale == 0.5
+    assert parse("checkpoint-x", "snapshots", {"x": "elsewhere/x"}).checkpoint == "elsewhere/x"
+    assert parse("minus-x", "snapshots", {"x": "elsewhere/x"}).checkpoint == "elsewhere/x"
+    assert parse("checkpoint-step-10", "snapshots").checkpoint == str(Path("snapshots") / "step-10")
+    for bad in ("layers-0-8+layers-8-15", "layers-0-15-minus-1x-layers-10-27", "layers-3-1-mlp"):
+        with pytest.raises(ValueError):
+            parse(bad)
+    # Round-1 labels keep their kinds.
+    assert parse("layers-0-15").kind == "layers" and parse("rank-rest-4").kind == "rank-rest"
+
+
+def test_scale_zero_is_base_and_one_is_fine_tuned(pair):
+    base, ft = pair
+    b, f = params(base), params(ft)
+    zero, one, half = build("scale-0", base, ft), build("scale-1", base, ft), update("scale-0.5", base, ft)
+    assert all(torch.equal(zero[n], b[n]) for n in b)
+    assert all(torch.equal(one[n], f[n]) for n in b)
+    assert all(torch.allclose(half[n], 0.5 * (f[n] - b[n]), atol=1e-7) for n in b)
+
+
+def test_attention_mlp_and_norms_reproduce_the_range(pair):
+    base, ft = pair
+    b = params(base)
+    whole = update("layers-1-1", base, ft)
+    attention, mlp = update("layers-1-1-attention", base, ft), update("layers-1-1-mlp", base, ft)
+    norms = norm_names(base)
+    for name in b:
+        in_layer = name.startswith("model.layers.1.")
+        if not in_layer:
+            assert not attention[name].any() and not mlp[name].any()
+            continue
+        if ".self_attn." in name:
+            assert torch.equal(attention[name], whole[name]) and not mlp[name].any()
+        elif ".mlp." in name:
+            assert torch.equal(mlp[name], whole[name]) and not attention[name].any()
+        else:  # the block's two layer norms take nothing
+            assert name in norms and not attention[name].any() and not mlp[name].any()
+        together = attention[name] + mlp[name] + (whole[name] if name in norms else 0)
+        assert torch.equal(together, whole[name])
+    # q_norm and k_norm sit under self_attn.
+    assert any(attention[n].any() for n in b if n.endswith("self_attn.q_norm.weight"))
+
+
+def test_union_of_ranges_is_the_sum_of_the_ranges(pair):
+    base, ft = pair
+    union = update("layers-0-0+layers-1-1", base, ft)
+    first, second = update("layers-0-0", base, ft), update("layers-1-1", base, ft)
+    assert all(torch.equal(union[n], first[n] + second[n]) for n in union)
+    every = update(f"layers-0-{N_LAYERS - 1}", base, ft)
+    assert all(torch.equal(union[n], every[n]) for n in union)
+
+
+def test_minus_beta_is_linear_and_beta_zero_is_the_range(pair):
+    base, ft = pair
+    plain = build("layers-0-0", base, ft)
+    zero = build("layers-0-0-minus-0x-layers-1-1", base, ft)
+    assert all(torch.equal(zero[n], plain[n]) for n in plain)
+    u0 = update("layers-0-0-minus-0x-layers-1-1", base, ft)
+    u1 = update("layers-0-0-minus-1x-layers-1-1", base, ft)
+    u3 = update("layers-0-0-minus-3x-layers-1-1", base, ft)
+    second = update("layers-1-1", base, ft)
+    for n in u0:
+        assert torch.allclose(u1[n], u0[n] - second[n], atol=1e-6)
+        assert torch.allclose(u3[n], u0[n] - 3 * second[n], atol=1e-6)
+        assert torch.allclose(u3[n] - u0[n], 3 * (u1[n] - u0[n]), atol=1e-6)
+
+
+def test_layer_range_rank(pair):
+    base, ft = pair
+    svd = graft_parts.SVDCache()
+    low = update("layers-1-1-rank-1", base, ft, svd=svd)
+    whole = update("layers-1-1", base, ft)
+    full = update("layers-1-1-rank-32", base, ft, svd=svd)
+    for name, p in base.named_parameters():
+        if not name.startswith("model.layers.1."):
+            assert not low[name].any()
+        elif p.dim() == 1:
+            assert torch.equal(low[name], whole[name])
+        else:
+            assert torch.linalg.matrix_rank(low[name], atol=1e-5) <= 1
+        assert torch.allclose(full[name], whole[name], atol=1e-6)
+
+
+def test_checkpoint_and_minus_checkpoint_split_the_update(pair):
+    base, ft = pair
+    b, f = params(base), params(ft)
+    middle = graft_parts.copy.deepcopy(base)
+    with torch.no_grad():
+        for (name, p), q in zip(middle.named_parameters(), ft.parameters()):
+            p.copy_(0.3 * p + 0.7 * q + 0.01 * torch.randn_like(p))
+    ckpt = update("checkpoint-mid", base, ft, ckpt=middle)
+    assert all(torch.equal(build("checkpoint-mid", base, ft, ckpt=middle)[n], params(middle)[n]) for n in b)
+    rest = update("minus-mid", base, ft, ckpt=middle)
+    assert all(torch.allclose(ckpt[n] + rest[n], f[n] - b[n], atol=1e-6) for n in b)
+
+
+def test_stored_numbers_of_new_kinds(pair):
+    base, _ = pair
+    p = dict(base.named_parameters())
+    total = sum(t.numel() for t in p.values())
+    count = lambda label: graft_parts.stored_numbers(graft_parts.parse_part(label), base)  # noqa: E731
+    layer = {i: sum(t.numel() for n, t in p.items() if n.startswith(f"model.layers.{i}.")) for i in range(N_LAYERS)}
+    attention = sum(t.numel() for n, t in p.items() if n.startswith("model.layers.1.self_attn."))
+    mlp = sum(t.numel() for n, t in p.items() if n.startswith("model.layers.1.mlp."))
+    assert count("scale-0.5") == total and count("checkpoint-x") == total
+    assert count("layers-1-1-attention") == attention and count("layers-1-1-mlp") == mlp
+    assert count("layers-0-0+layers-1-1") == layer[0] + layer[1]
+    assert count("layers-0-0-minus-2x-layers-1-1") == layer[0] + layer[1]
+    one = [t for n, t in p.items() if n.startswith("model.layers.1.")]
+    assert count("layers-1-1-rank-2") == sum(2 * sum(t.shape) if t.dim() == 2 else t.numel() for t in one)
+
+
+def test_sample_items_is_seeded_and_sorted(tmp_path):
+    src = tmp_path / "src.jsonl"
+    src.write_text("".join(json.dumps({"id": f"q{i:03d}", "answer": 0}) + "\n" for i in range(100)))
+    first = graft_parts.sample_items(src, 10, 5300)
+    assert len(first) == 10 and [r["id"] for r in first] == sorted(r["id"] for r in first)
+    assert first == graft_parts.sample_items(src, 10, 5300)
+    assert first != graft_parts.sample_items(src, 10, 1)
