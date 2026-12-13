@@ -74,7 +74,7 @@ over the block matrices plus the 1-D block entries for rank-r (over the range
 for layers-a-b-rank-r); the entry count of the tensors the part covers for
 rank-rest-r (the blocks) and minus-*, checkpoint-* and scale-* (all N).
 
-Scoring, for each part (dev splits only):
+Scoring, for each part (dev splits; --test below):
   - multiple choice on --splits and on each --extra-mc SPLIT BASE_PRED FT_PRED
     (a split outside the three default dev splits, with the base and
     fine-tuned models' predictions on it) with evaluate_model.predict and
@@ -101,6 +101,18 @@ SRC, sorted by id (runs/2026-12-13-graft-parts/aux_mc_sample_10000.jsonl is
 
 --limit N scores only the first N items of each split and writes to
 <out-dir>-limit-N, with the gold and reference files cut to the same items.
+
+--test scores parts on the test splits, and refuses to start unless
+--selection (runs/2026-12-13-graft-parts/selection.json) exists, lists every
+part asked for, and is older than every file already under the test run
+directory (runs/2026-12-13-graft-parts-test/ by default). It scores multiple
+choice on medmcqa_test, medqa_test and mmlu_nonmed_test against
+runs/2026-11-18-{base-model,finetuned}, and the probe on medmcqa_test by
+transfer as probe_knowledge.py transfer does it: features of the part on
+medmcqa_dev and medmcqa_test, a probe fitted on all of dev with the layer and
+lambda chosen on dev's inner 20%, predicting test
+(<label>/medmcqa_test.probe-plain.from-medmcqa_dev.jsonl, against
+runs/2026-12-09-knowledge-probe/{base,finetuned}/ files of the same name).
 
 --describe-snapshots step-10 step-20 ... writes snapshot-differences.json:
 how many entries of each bf16 snapshot differ from the bf16 base model, per
@@ -152,6 +164,10 @@ MAX_RANK = 256
 KIND_ORDER = ["reference", "random", "scale", "blocks", "embedding", "rank", "rank-rest", "layers", "layers-union",
               "layers-module", "layers-rank", "layers-minus", "minus", "checkpoint"]
 REGISTRY = "references.json"
+TEST_OUT_DIR = "runs/2026-12-13-graft-parts-test"
+TEST_SPLITS = ["data/splits/medmcqa_test.jsonl", "data/splits/medqa_test.jsonl", "data/splits/mmlu_nonmed_test.jsonl"]
+TEST_PROBE_SPLIT = "data/splits/medmcqa_test.jsonl"
+SELECTION = "runs/2026-12-13-graft-parts/selection.json"
 
 
 # ---------------------------------------------------------------------------
@@ -505,8 +521,13 @@ def mc_paths(part_dir: Path, split: str) -> tuple[Path, Path]:
     return pred, pred.with_name(pred.name.removesuffix(".jsonl") + ".score.json")
 
 
-def probe_paths(part_dir: Path, split: str) -> tuple[Path, Path]:
-    pred = part_dir / f"{split_name(split)}.probe-{VARIANT}.jsonl"
+def probe_name(split: str, train: str | None = None) -> str:
+    """A probe prediction file's name: cross-validated on split, or transferred from train."""
+    return f"{split_name(split)}.probe-{VARIANT}" + (f".from-{split_name(train)}" if train else "") + ".jsonl"
+
+
+def probe_paths(part_dir: Path, split: str, train: str | None = None) -> tuple[Path, Path]:
+    pred = part_dir / probe_name(split, train)
     return pred, pred.with_name(pred.name.removesuffix(".jsonl") + ".score.json")
 
 
@@ -522,8 +543,8 @@ def mc_done(part_dir: Path, split: str) -> bool:
     return pred.exists() and pred.with_name(pred.name.removesuffix(".jsonl") + ".meta.json").exists() and sc.exists()
 
 
-def probe_done(part_dir: Path, split: str) -> bool:
-    pred, sc = probe_paths(part_dir, split)
+def probe_done(part_dir: Path, split: str, train: str | None = None) -> bool:
+    pred, sc = probe_paths(part_dir, split, train)
     return pred.exists() and pred.with_name(pred.name.removesuffix(".jsonl") + ".meta.json").exists() and sc.exists()
 
 
@@ -547,12 +568,15 @@ class Scorer:
         extra = {split: {"base": base, "finetuned": ft} for split, base, ft in (args.extra_mc or [])}
         self.mc_splits = list(args.splits) + [s for s in extra if s not in args.splits]
         self.probe_split = None if args.probe_split == "none" else args.probe_split
+        self.probe_train = getattr(args, "probe_train", None)  # test mode: the probe is fitted on this split
         needed = set(self.mc_splits) | ({self.probe_split} if self.probe_split else set())
+        if self.probe_split and self.probe_train:
+            needed.add(self.probe_train)
         self.items = {s: evaluate_model.read_jsonl(s)[: args.limit] for s in sorted(needed)}
         self.gold, self.mc_ref, self.probe_ref = {}, {}, {}
         self._reference_files(extra)
         self.registry = update_registry(self.out, self.mc_splits, self.probe_split, self.gold, self.mc_ref,
-                                        self.probe_ref)
+                                        self.probe_ref, self.probe_train)
         t0 = time.time()
         self.base_model, self.tokenizer = evaluate_model.load_model(args.base, self.device)
         self.ft_model = graft.load_ft(args.ft, self.device)
@@ -571,7 +595,7 @@ class Scorer:
         for split, items in self.items.items():
             name = split_name(split)
             mc = extra.get(split) or {k: f"{v}/{name}.mc.jsonl" for k, v in MC_REF.items()}
-            probe = {k: f"{v}/{name}.probe-{VARIANT}.jsonl" for k, v in PROBE_REF.items()}
+            probe = {k: f"{v}/{probe_name(split, self.probe_train)}" for k, v in PROBE_REF.items()}
             gold = split
             if self.args.limit:
                 ids = [item["id"] for item in items]
@@ -594,7 +618,7 @@ class Scorer:
         part = parse_part(label, self.args.snapshot_dir, self.checkpoints)
         part_dir = self.out / label
         need_mc = [s for s in self.mc_splits if not mc_done(part_dir, s)]
-        need_probe = bool(self.probe_split) and not probe_done(part_dir, self.probe_split)
+        need_probe = bool(self.probe_split) and not probe_done(part_dir, self.probe_split, self.probe_train)
         record_path = part_dir / "part.json"
         if record_path.exists() and not need_mc and not need_probe:
             print(f"{label}: done, skipped", flush=True)
@@ -639,14 +663,16 @@ class Scorer:
                 evaluate_model.write_predictions(pred, items, rows, info, {**extra, "part": info_part})
                 write_score(self.gold[split], pred, self.mc_ref[split]["base"], self.mc_ref[split]["finetuned"], sc)
             if need_probe:
-                split = self.probe_split
                 tag = self.tag(label)
                 info = {"model": model_name, "load_seconds": seconds["build"], "graft": info_part}
-                npy, shape, ex_seconds = probe_grafts.extract_graft(
-                    model, self.tokenizer, self.items[split], split, VARIANT, tag, info,
-                    self.args.probe_batch_size, self.args.probe_max_tokens, self.device)
-                seconds["extract"] = round(ex_seconds, 1)
-                print(f"{label}: features {shape} in {ex_seconds:.0f}s", flush=True)
+                # Test mode extracts the training split too; its features fit the probe that predicts the test split.
+                for split in ([self.probe_train] if self.probe_train else []) + [self.probe_split]:
+                    npy, shape, ex_seconds = probe_grafts.extract_graft(
+                        model, self.tokenizer, self.items[split], split, VARIANT, tag, info,
+                        self.args.probe_batch_size, self.args.probe_max_tokens, self.device)
+                    key = "extract" if split == self.probe_split and not self.probe_train else f"extract.{split_name(split)}"
+                    seconds[key] = round(ex_seconds, 1)
+                    print(f"{label}: features {shape} on {split_name(split)} in {ex_seconds:.0f}s", flush=True)
             if self.device.startswith("cuda"):
                 seconds["peak_allocated_gib_before_cv"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
             del model
@@ -658,13 +684,17 @@ class Scorer:
             split = self.probe_split
             tag = self.tag(label)
             t0 = time.time()
-            probe_knowledge.cmd_cv(argparse.Namespace(
-                tag=tag, split=split, variant=VARIANT, no_question=False, device=self.device,
-                lambdas=sorted(probe_knowledge.LAMBDAS), out_dir=str(part_dir)))
-            seconds["cv"] = round(time.time() - t0, 1)
-            # cmd_cv writes <out_dir>/<tag>/; move its two files up into the part directory.
+            common = dict(tag=tag, split=split, variant=VARIANT, no_question=False, device=self.device,
+                          lambdas=sorted(probe_knowledge.LAMBDAS), out_dir=str(part_dir))
+            if self.probe_train:
+                probe_knowledge.cmd_transfer(argparse.Namespace(train_split=self.probe_train, **common))
+                seconds["transfer"] = round(time.time() - t0, 1)
+            else:
+                probe_knowledge.cmd_cv(argparse.Namespace(**common))
+                seconds["cv"] = round(time.time() - t0, 1)
+            # cmd_cv and cmd_transfer write <out_dir>/<tag>/; move their two files up into the part directory.
             written = part_dir / tag
-            pred, sc = probe_paths(part_dir, split)
+            pred, sc = probe_paths(part_dir, split, self.probe_train)
             for src in (written / pred.name, written / pred.name.replace(".jsonl", ".meta.json")):
                 os.replace(src, part_dir / src.name)
             written.rmdir()
@@ -707,8 +737,15 @@ def _sort_key(row: dict):
     return (KIND_ORDER.index(row["kind"]), -numbers[0] if row["kind"] == "random" else 0, numbers, part)
 
 
+def _probe_choice(meta: dict) -> dict:
+    """What a probe's meta says about its layers: the per-layer curve (cv) or the chosen layer and lambda (transfer)."""
+    if meta.get("mode") == "transfer":
+        return {"layer": meta["layer"], "lambda": meta["lambda"]}
+    return {"per_layer_accuracy": meta["per_layer_accuracy"]}
+
+
 def update_registry(out: Path, mc_splits: list[str], probe_split: str | None, gold: dict, mc_ref: dict,
-                    probe_ref: dict) -> dict:
+                    probe_ref: dict, probe_train: str | None = None) -> dict:
     """Merge this process's splits and reference files into <out>/references.json and return it.
 
     The summary shows every split in the registry, so processes scoring
@@ -720,6 +757,8 @@ def update_registry(out: Path, mc_splits: list[str], probe_split: str | None, go
         registry["mc"][split] = {"gold": gold[split], **mc_ref[split]}
     if probe_split:
         registry["probe"][probe_split] = {"gold": gold[probe_split], **probe_ref[probe_split]}
+        if probe_train:
+            registry["probe"][probe_split]["train"] = probe_train
     _atomic_write(path, json.dumps(registry, indent=2) + "\n")
     return registry
 
@@ -741,10 +780,11 @@ def summary_rows(out: Path, registry: dict, total: int) -> list[dict]:
                                             "recovery": float(ref == "finetuned"), "recovery_ci95": None,
                                             "letter_mass_mean": sum(masses) / len(masses)}
         for split, files in probe_splits.items():
-            # The per-layer curve comes from the reference run's own meta (all items, also under --limit).
-            curve = _meta(f"{PROBE_REF[ref]}/{split_name(split)}.probe-{VARIANT}.jsonl")["per_layer_accuracy"]
+            # The per-layer curve, or the transferred probe's layer, comes from the reference run's own meta
+            # (all items, also under --limit).
+            meta = _meta(f"{PROBE_REF[ref]}/{probe_name(split, files.get('train'))}")
             row["probe"] = {"accuracy": score.score(files["gold"], files[ref])["accuracy"],
-                            "recovery": float(ref == "finetuned"), "recovery_ci95": None, "per_layer_accuracy": curve}
+                            "recovery": float(ref == "finetuned"), "recovery_ci95": None, **_probe_choice(meta)}
         rows.append(row)
     for record_path in sorted(out.glob("*/part.json")):
         record = json.loads(record_path.read_text())
@@ -760,14 +800,13 @@ def summary_rows(out: Path, registry: dict, total: int) -> list[dict]:
             row["mc"][split_name(split)] = {"accuracy": result["accuracy"], "recovery": result["recovery"]["value"],
                                             "recovery_ci95": result["recovery"]["ci95"],
                                             "letter_mass_mean": meta["letter_mass_mean"]}
-        for split in probe_splits:
-            if not probe_done(part_dir, split):
+        for split, files in probe_splits.items():
+            if not probe_done(part_dir, split, files.get("train")):
                 continue
-            pred, sc = probe_paths(part_dir, split)
+            pred, sc = probe_paths(part_dir, split, files.get("train"))
             result, meta = json.loads(sc.read_text()), _meta(pred)
             row["probe"] = {"accuracy": result["accuracy"], "recovery": result["recovery"]["value"],
-                            "recovery_ci95": result["recovery"]["ci95"],
-                            "per_layer_accuracy": meta["per_layer_accuracy"]}
+                            "recovery_ci95": result["recovery"]["ci95"], **_probe_choice(meta)}
         rows.append(row)
     return sorted(rows, key=_sort_key)
 
@@ -844,6 +883,31 @@ def sample_items(src: str | Path, n: int, seed: int = SEED) -> list[dict]:
     return sorted(random.Random(seed).sample(rows, n), key=lambda row: row["id"])
 
 
+def check_selection(labels: list[str], selection: str | Path, out_dir: str | Path) -> dict:
+    """Refuse test scoring unless selection.json exists, lists every label, and predates every test output.
+
+    Returns the selection. A test output older than selection.json would mean a
+    test split was scored before the choice was written down.
+    """
+    selection = Path(selection)
+    if not selection.exists():
+        raise SystemExit(f"test mode refused: {selection} does not exist; write the selection before scoring test")
+    chosen = json.loads(selection.read_text())
+    listed = chosen.get("parts")
+    if not isinstance(listed, list):
+        raise SystemExit(f"test mode refused: {selection} has no list under \"parts\"")
+    missing = [label for label in labels if label not in listed]
+    if missing:
+        raise SystemExit(f"test mode refused: {', '.join(missing)} not listed in {selection}")
+    written = selection.stat().st_mtime
+    out_dir = Path(out_dir)
+    if out_dir.exists():
+        older = [p for p in out_dir.rglob("*") if p.is_file() and p.stat().st_mtime < written]
+        if older:
+            raise SystemExit(f"test mode refused: {older[0]} is older than {selection}")
+    return chosen
+
+
 def name_path(text: str) -> tuple[str, str]:
     name, sep, path = text.partition("=")
     if not sep or not name or not path:
@@ -855,6 +919,9 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--parts", nargs="+", help="part labels to score, in order")
     parser.add_argument("--describe-snapshots", nargs="+", help="snapshot names to compare with base (no scoring)")
+    parser.add_argument("--test", action="store_true",
+                        help="score the test splits; only parts listed in --selection (see above)")
+    parser.add_argument("--selection", default=SELECTION, help="selection.json that test mode requires")
     parser.add_argument("--write-sample", nargs=3, metavar=("SRC", "N", "OUT"),
                         help="write a seeded (--seed) random sample of N items of SRC, sorted by id, to OUT")
     parser.add_argument("--base", default="Qwen/Qwen3-1.7B")
@@ -866,7 +933,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--extra-mc", nargs=3, action="append", metavar=("SPLIT", "BASE_PRED", "FT_PRED"),
                         help="one more multiple-choice split, with the base and fine-tuned models' predictions on it")
     parser.add_argument("--probe-split", default=PROBE_SPLIT, help='"none" skips the knowledge probe')
-    parser.add_argument("--out-dir", default=OUT_DIR)
+    parser.add_argument("--out-dir", help=f"run directory (default {OUT_DIR}; with --test {TEST_OUT_DIR})")
     parser.add_argument("--limit", type=int, help="score only the first N items (writes to <out-dir>-limit-N)")
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--max-rank", type=int, default=MAX_RANK, help="singular triplets kept per matrix")
@@ -875,9 +942,20 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--probe-max-tokens", type=int, default=64 * 1024)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args(argv)
-    scored = args.splits + [e[0] for e in args.extra_mc or []] + [args.probe_split]
-    if any("_test" in Path(s).name for s in scored):
-        parser.error("graft_parts.py scores dev splits only")
+    if args.test:
+        if args.extra_mc or args.splits != SPLITS or args.probe_split != PROBE_SPLIT:
+            parser.error("--test scores its fixed test splits; drop --splits, --extra-mc and --probe-split")
+        if not args.parts or args.describe_snapshots or args.write_sample:
+            parser.error("--test needs --parts and nothing else to do")
+        args.splits, args.probe_split, args.probe_train = TEST_SPLITS, TEST_PROBE_SPLIT, PROBE_SPLIT
+        args.out_dir = args.out_dir or TEST_OUT_DIR
+        out = f"{args.out_dir.rstrip('/')}-limit-{args.limit}" if args.limit else args.out_dir
+        check_selection(args.parts, args.selection, out)
+    else:
+        args.out_dir = args.out_dir or OUT_DIR
+        scored = args.splits + [e[0] for e in args.extra_mc or []] + [args.probe_split]
+        if any("_test" in Path(s).name for s in scored):
+            parser.error("graft_parts.py scores dev splits only, unless --test")
     if args.write_sample:
         src, n, out = args.write_sample
         rows = sample_items(src, int(n), args.seed)

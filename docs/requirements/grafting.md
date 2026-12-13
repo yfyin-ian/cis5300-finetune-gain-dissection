@@ -31,9 +31,13 @@ Each part is scored in multiple choice on the three dev splits (accuracy and mea
 
 On one A100 a process holds about 11 GB for the base and fine-tuned models, 1 GB more once the SVDs exist, and peaks at 35 GB of reserved memory while extracting features.
 
+`graft_parts.py --test` scores parts on the test splits and writes to `runs/2026-12-13-graft-parts-test/`, with its own `summary.json` and `summary.md`. It refuses to start unless `runs/2026-12-13-graft-parts/selection.json` exists, lists every part asked for under `parts`, and is older than every file already in the test run directory. It scores multiple choice on `medmcqa_test`, `medqa_test` and `mmlu_nonmed_test` against `runs/2026-11-18-{base-model,finetuned}/<split>.mc.jsonl`, and the probe on `medmcqa_test` by transfer, as `probe_knowledge.py transfer` does it: the part's features are extracted on `medmcqa_dev` and `medmcqa_test`, the probe is fitted on all of dev with the layer and lambda chosen on dev's inner 20%, and it predicts test (`<label>/medmcqa_test.probe-plain.from-medmcqa_dev.jsonl`, against the base and fine-tuned files of the same name in `runs/2026-12-09-knowledge-probe/`). Recovery and paired CIs come from `score.py`; the summary gives the transferred probe's layer and lambda in place of the per-layer curve. Without `--test`, `graft_parts.py` refuses any test split.
+
 ## 规则
 
 - The test budget is chosen on dev by a rule fixed beforehand: the smallest budget whose multiple-choice recovery on `medmcqa_dev` is at least 0.90, else 1e-1. The choice is written to `selection.json` before any test split is scored.
+
+- Parts of `graft_parts.py` are scored on test only when listed in `runs/2026-12-13-graft-parts/selection.json`, written before any test split is scored.
 
 - Learned masks are trained on `medmcqa_train` and selected on train plus the first 1,000 `medmcqa_dev` items; test splits are scored only under the rule in the run's `selection.json`.
 
@@ -51,7 +55,7 @@ On one A100 a process holds about 11 GB for the base and fine-tuned models, 1 GB
 - code/graft.py: weight_delta, eligible_deltas, kth_largest_bits, magnitude_threshold, graft_masks, apply_graft, graft_breakdown, main
 - code/learn_graft_mask.py: soft_mask, rounded_mask, base_mask, MaskLearner, save_mask, load_mask, main
 - code/finetune.py: letter_loss
-- code/graft_parts.py: parse_part, checkpoint_path, covered, random_indices, RandomSubset, SVDCache, part_values, build_part, stored_numbers, describe_difference, Scorer, update_registry, summary_rows, summary_markdown, write_summary, sample_items, main
+- code/graft_parts.py: parse_part, checkpoint_path, covered, random_indices, RandomSubset, SVDCache, part_values, build_part, stored_numbers, describe_difference, probe_name, Scorer, update_registry, summary_rows, summary_markdown, write_summary, sample_items, check_selection, main
 
 ## 测试
 

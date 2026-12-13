@@ -327,3 +327,61 @@ def test_sample_items_is_seeded_and_sorted(tmp_path):
     assert len(first) == 10 and [r["id"] for r in first] == sorted(r["id"] for r in first)
     assert first == graft_parts.sample_items(src, 10, 5300)
     assert first != graft_parts.sample_items(src, 10, 1)
+
+
+def write_selection(path: Path, parts: list[str]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"rule": "test", "parts": parts}))
+    return path
+
+
+def test_test_mode_refuses_without_a_selection(tmp_path):
+    with pytest.raises(SystemExit, match="does not exist"):
+        graft_parts.check_selection(["layers-0-15"], tmp_path / "selection.json", tmp_path / "test-run")
+
+
+def test_test_mode_refuses_a_part_the_selection_does_not_list(tmp_path):
+    selection = write_selection(tmp_path / "selection.json", ["layers-0-15", "rank-2"])
+    with pytest.raises(SystemExit, match="rank-16 not listed"):
+        graft_parts.check_selection(["rank-2", "rank-16"], selection, tmp_path / "test-run")
+    assert graft_parts.check_selection(["rank-2", "layers-0-15"], selection, tmp_path / "test-run")["parts"]
+
+
+def test_test_mode_refuses_test_outputs_older_than_the_selection(tmp_path):
+    import os
+
+    out = tmp_path / "test-run"
+    early = out / "rank-2" / "medmcqa_test.mc.jsonl"
+    early.parent.mkdir(parents=True)
+    early.write_text("")
+    selection = write_selection(tmp_path / "selection.json", ["rank-2"])
+    os.utime(early, (selection.stat().st_mtime - 60,) * 2)
+    with pytest.raises(SystemExit, match="older than"):
+        graft_parts.check_selection(["rank-2"], selection, out)
+    os.utime(early, (selection.stat().st_mtime + 60,) * 2)
+    graft_parts.check_selection(["rank-2"], selection, out)
+
+
+def test_main_refuses_before_loading_any_model(tmp_path):
+    selection = write_selection(tmp_path / "selection.json", ["rank-2"])
+    out = str(tmp_path / "test-run")
+    with pytest.raises(SystemExit, match="rank-16 not listed"):
+        graft_parts.main(["--test", "--parts", "rank-16", "--selection", str(selection), "--out-dir", out])
+    with pytest.raises(SystemExit, match="does not exist"):
+        graft_parts.main(["--test", "--parts", "rank-2", "--selection", str(tmp_path / "none.json"), "--out-dir", out])
+    # A --limit smoke writes to <out>-limit-N, and is checked against that directory.
+    with pytest.raises(SystemExit, match="rank-16 not listed"):
+        graft_parts.main(["--test", "--limit", "8", "--parts", "rank-16", "--selection", str(selection),
+                          "--out-dir", out])
+    with pytest.raises(SystemExit):
+        graft_parts.main(["--test", "--parts", "rank-2", "--splits", "data/splits/medmcqa_dev.jsonl",
+                          "--selection", str(selection), "--out-dir", out])
+    # Without --test, a test split is refused whatever the selection says.
+    with pytest.raises(SystemExit):
+        graft_parts.main(["--parts", "rank-2", "--splits", "data/splits/medmcqa_test.jsonl", "--out-dir", out])
+
+
+def test_probe_file_names_for_cv_and_transfer():
+    assert graft_parts.probe_name("data/splits/medmcqa_dev.jsonl") == "medmcqa_dev.probe-plain.jsonl"
+    assert (graft_parts.probe_name("data/splits/medmcqa_test.jsonl", "data/splits/medmcqa_dev.jsonl")
+            == "medmcqa_test.probe-plain.from-medmcqa_dev.jsonl")
