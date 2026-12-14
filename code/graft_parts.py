@@ -33,9 +33,22 @@ model is scored in. Part labels (they name the output directories):
                          parameters; <name> is given a path with --checkpoint
                          name=path, else it is a directory under --snapshot-dir
                          (e.g. minus-step-10)
+  minus-<beta>x-<name>   all of delta minus beta * (theta_ckpt - theta_base),
+                         i.e. theta = theta_ft - beta * (theta_ckpt -
+                         theta_base); minus-1x-<name> equals minus-<name>
   checkpoint-<name>      the checkpoint itself (its part is theta_ckpt -
                          theta_base); with minus-<name> it scores both halves
                          of a two-way split of delta
+  projection-on-<name>   per parameter tensor T, the projection of delta[T] on
+                         d[T] = theta_ckpt[T] - theta_base[T]:
+                         (<delta[T], d[T]> / <d[T], d[T]>) * d[T], inner
+                         products in float64; a tensor whose d[T] is zero
+                         keeps its base value
+  without-projection-on-<name>
+                         per tensor, delta[T] minus that projection (a tensor
+                         whose d[T] is zero keeps its full delta); with
+                         projection-on-<name> it splits delta in two parts
+                         that are orthogonal tensor by tensor
   scale-<alpha>          theta_base + alpha * delta over all parameters
                          (scale-1 is the fine-tuned model, scale-0 the base)
   layers-<a>-<b>-attention / layers-<a>-<b>-mlp
@@ -72,7 +85,8 @@ random subsets, blocks, embedding and layer ranges (also attention / mlp
 only, unions, and both ranges of a minus-beta part); r * (rows + cols) summed
 over the block matrices plus the 1-D block entries for rank-r (over the range
 for layers-a-b-rank-r); the entry count of the tensors the part covers for
-rank-rest-r (the blocks) and minus-*, checkpoint-* and scale-* (all N).
+rank-rest-r (the blocks) and minus-*, checkpoint-*, projection-on-*,
+without-projection-on-* and scale-* (all N).
 
 Scoring, for each part (dev splits; --test below):
   - multiple choice on --splits and on each --extra-mc SPLIT BASE_PRED FT_PRED
@@ -162,7 +176,9 @@ VARIANT = "plain"
 SEED = 5300
 MAX_RANK = 256
 KIND_ORDER = ["reference", "random", "scale", "blocks", "embedding", "rank", "rank-rest", "layers", "layers-union",
-              "layers-module", "layers-rank", "layers-minus", "minus", "checkpoint"]
+              "layers-module", "layers-rank", "layers-minus", "minus", "checkpoint", "without-projection",
+              "projection"]
+CHECKPOINT_KINDS = ("minus", "checkpoint", "projection", "without-projection")
 REGISTRY = "references.json"
 TEST_OUT_DIR = "runs/2026-12-13-graft-parts-test"
 TEST_SPLITS = ["data/splits/medmcqa_test.jsonl", "data/splits/medqa_test.jsonl", "data/splits/mmlu_nonmed_test.jsonl"]
@@ -185,7 +201,7 @@ class Part:
     last: int | None = None
     rank: int | None = None
     checkpoint: str | None = None
-    scale: float | None = None  # scale-<alpha>: alpha; layers-minus: beta
+    scale: float | None = None  # scale-<alpha>: alpha; layers-minus and minus-<beta>x: beta
     ranges: tuple[tuple[int, int], ...] | None = None  # layer unions
     module: str | None = None  # layers-module: "self_attn" or "mlp"
     minus_first: int | None = None
@@ -207,6 +223,10 @@ _PATTERNS = [
     (re.compile(r"rank-rest-(?P<r>\d+)"), "rank-rest"),
     (re.compile(r"rank-(?P<r>\d+)"), "rank"),
     (re.compile(r"checkpoint-(?P<name>.+)"), "checkpoint"),
+    (re.compile(r"without-projection-on-(?P<name>.+)"), "without-projection"),
+    (re.compile(r"projection-on-(?P<name>.+)"), "projection"),
+    # beta starts with a digit or a dot, so checkpoint names such as step-10 stay plain minus-<name>
+    (re.compile(r"minus-(?P<beta>[0-9.][0-9.eE+-]*?)x-(?P<name>.+)"), "minus"),
     (re.compile(r"minus-(?P<name>.+)"), "minus"),
 ]
 MODULES = {"attention": "self_attn", "mlp": "mlp"}
@@ -269,8 +289,10 @@ def parse_part(label: str, snapshot_dir: str = SNAPSHOT_DIR, checkpoints: dict[s
                         minus_first=minus_first, minus_last=minus_last)
         if kind in ("rank", "rank-rest"):
             return Part(label, kind, rank=int(match["r"]))
-        if kind in ("minus", "checkpoint"):
-            return Part(label, kind, checkpoint=checkpoint_path(match["name"], snapshot_dir, checkpoints))
+        if kind in CHECKPOINT_KINDS:
+            path = checkpoint_path(match["name"], snapshot_dir, checkpoints)
+            beta = match.groupdict().get("beta")
+            return Part(label, kind, checkpoint=path, scale=None if beta is None else float(beta))
         return Part(label, kind)
     raise ValueError(f"unknown part label {label!r}")
 
@@ -372,6 +394,23 @@ class SVDCache:
         return (u[:, :r] * s[:r]) @ vh[:r]
 
 
+def projection_onto(delta: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
+    """The projection of delta on direction, (<delta, d> / <d, d>) * d, with the inner products in float64.
+
+    Zero when direction is zero. Returned in delta's dtype. The inner products
+    run over chunks of 2**24 entries, so the float64 copies stay small.
+    """
+    x, d = delta.reshape(-1), direction.reshape(-1)
+    xd = dd = 0.0
+    for start in range(0, d.numel(), 2**24):
+        dc = d[start:start + 2**24].double()
+        xd += float(torch.dot(x[start:start + 2**24].double(), dc))
+        dd += float(torch.dot(dc, dc))
+    if dd == 0:
+        return torch.zeros_like(delta)
+    return (direction * (xd / dd)).to(delta.dtype)
+
+
 def part_values(part: Part, base_model, ft_model, svd: SVDCache | None = None, ckpt_model=None,
                 seed: int = SEED):
     """Yield (name, new fp32 value) for every parameter the part changes; others keep the base value.
@@ -384,7 +423,7 @@ def part_values(part: Part, base_model, ft_model, svd: SVDCache | None = None, c
     if base.keys() != ft.keys():
         raise ValueError("base and fine-tuned parameter names differ")
     ckpt = dict(ckpt_model.named_parameters()) if ckpt_model is not None else None
-    if part.kind in ("minus", "checkpoint") and ckpt is None:
+    if part.kind in CHECKPOINT_KINDS and ckpt is None:
         raise ValueError(f"{part.label} needs ckpt_model")
     subset = None
     if part.kind == "random":
@@ -440,7 +479,23 @@ def part_values(part: Part, base_model, ft_model, svd: SVDCache | None = None, c
             yield name, b + (approx if part.kind == "rank" else delta - approx)
         elif part.kind == "minus":
             c = ckpt[name].detach().to(device=device, dtype=torch.float32)
-            yield name, f - (c - b)
+            if part.scale is None or part.scale == 1:
+                yield name, f - (c - b)
+            elif part.scale != 0:
+                yield name, f - part.scale * (c - b)
+            else:
+                yield name, f
+        elif part.kind in ("projection", "without-projection"):
+            c = ckpt[name].detach().to(device=device, dtype=torch.float32)
+            delta = f - b
+            along = projection_onto(delta, c - b)
+            if not along.any():  # the checkpoint left this tensor alone: the whole update is the rest
+                if part.kind == "without-projection":
+                    yield name, f
+            elif part.kind == "projection":
+                yield name, b + along
+            else:
+                yield name, b + (delta - along)
         else:
             raise ValueError(part.kind)
 
@@ -473,7 +528,7 @@ def stored_numbers(part: Part, base_model) -> int:
                    for n, p in params.items() if covered(part, n))
     if part.kind == "rank-rest":
         return sum(p.numel() for n, p in params.items() if is_block(n))
-    if part.kind in ("minus", "checkpoint", "scale"):
+    if part.kind in CHECKPOINT_KINDS + ("scale",):
         return sum(p.numel() for p in params.values())
     raise ValueError(part.kind)
 
@@ -638,7 +693,7 @@ class Scorer:
 
         if need_mc or need_probe:
             t0 = time.time()
-            ckpt = graft.load_ft(part.checkpoint, self.device) if part.kind in ("minus", "checkpoint") else None
+            ckpt = graft.load_ft(part.checkpoint, self.device) if part.kind in CHECKPOINT_KINDS else None
             svd_before = self.svd.seconds
             model = build_part(part, self.base_model, self.ft_model, self.svd, ckpt, self.args.seed)
             del ckpt

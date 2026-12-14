@@ -385,3 +385,90 @@ def test_probe_file_names_for_cv_and_transfer():
     assert graft_parts.probe_name("data/splits/medmcqa_dev.jsonl") == "medmcqa_dev.probe-plain.jsonl"
     assert (graft_parts.probe_name("data/splits/medmcqa_test.jsonl", "data/splits/medmcqa_dev.jsonl")
             == "medmcqa_test.probe-plain.from-medmcqa_dev.jsonl")
+
+
+def a_checkpoint(base, ft):
+    """A third model between base and ft, so its update is neither zero nor parallel to the fine-tuned update."""
+    middle = graft_parts.copy.deepcopy(base)
+    torch.manual_seed(7)
+    with torch.no_grad():
+        for p, q in zip(middle.parameters(), ft.parameters()):
+            p.copy_(0.6 * p + 0.4 * q + 0.01 * torch.randn_like(p))
+    return middle
+
+
+def test_parse_minus_beta_and_projection_labels():
+    parse = graft_parts.parse_part
+    ckpts = {"non-medical-mc": "ck/fp32"}
+    beta = parse("minus-0.25x-non-medical-mc", checkpoints=ckpts)
+    assert (beta.kind, beta.scale, beta.checkpoint) == ("minus", 0.25, "ck/fp32")
+    assert parse("minus-1e-1x-step-10", "snapshots").scale == 0.1
+    # Plain minus-<name> parses exactly as before, also for names with digits and dashes.
+    assert parse("minus-step-10", "snapshots") == graft_parts.Part(
+        "minus-step-10", "minus", checkpoint=str(Path("snapshots") / "step-10"))
+    assert parse("minus-non-medical-mc", checkpoints=ckpts) == graft_parts.Part(
+        "minus-non-medical-mc", "minus", checkpoint="ck/fp32")
+    without = parse("without-projection-on-non-medical-mc", checkpoints=ckpts)
+    along = parse("projection-on-non-medical-mc", checkpoints=ckpts)
+    assert (without.kind, without.checkpoint) == ("without-projection", "ck/fp32")
+    assert (along.kind, along.checkpoint) == ("projection", "ck/fp32")
+
+
+def test_minus_one_x_equals_minus_and_beta_is_linear(pair):
+    base, ft = pair
+    ckpt = a_checkpoint(base, ft)
+    b, c = params(base), params(ckpt)
+    plain = build("minus-mid", base, ft, ckpt=ckpt)
+    one = build("minus-1x-mid", base, ft, ckpt=ckpt)
+    assert all(torch.equal(plain[n], one[n]) for n in b)
+    zero = build("minus-0x-mid", base, ft, ckpt=ckpt)
+    assert all(torch.equal(zero[n], params(ft)[n]) for n in b)
+    half = update("minus-0.5x-mid", base, ft, ckpt=ckpt)
+    full = update("minus-mid", base, ft, ckpt=ckpt)
+    ft_update = {n: params(ft)[n] - b[n] for n in b}
+    for n in b:
+        assert torch.allclose(half[n], ft_update[n] - 0.5 * (c[n] - b[n]), atol=1e-6)
+        assert torch.allclose(full[n], ft_update[n] - (c[n] - b[n]), atol=1e-6)
+
+
+def test_projection_parts_split_the_update_into_parallel_and_orthogonal_pieces(pair):
+    base, ft = pair
+    ckpt = a_checkpoint(base, ft)
+    b, f, c = params(base), params(ft), params(ckpt)
+    along = update("projection-on-mid", base, ft, ckpt=ckpt)
+    rest = update("without-projection-on-mid", base, ft, ckpt=ckpt)
+    for n in b:
+        delta, direction = (f[n] - b[n]).double(), (c[n] - b[n]).double()
+        # The two parts sum to the fine-tuned update.
+        assert torch.allclose(along[n] + rest[n], f[n] - b[n], atol=1e-6)
+        # The projection part is parallel to the checkpoint's update, with the least-squares coefficient.
+        coefficient = (delta * direction).sum() / (direction * direction).sum()
+        assert torch.allclose(along[n].double(), coefficient * direction, atol=1e-6)
+        # The rest is orthogonal to the checkpoint's update and to the projection part, tensor by tensor.
+        scale = delta.norm() * direction.norm()
+        assert abs(float((rest[n].double() * direction).sum())) < 1e-5 * float(scale)
+        assert abs(float((rest[n].double() * along[n].double()).sum())) < 1e-5 * float(delta.norm()) ** 2
+
+
+def test_projection_on_a_zero_update_keeps_the_whole_update(pair):
+    base, ft = pair
+    b, f = params(base), params(ft)
+    along = build("projection-on-base", base, ft, ckpt=base)
+    rest = build("without-projection-on-base", base, ft, ckpt=base)
+    assert all(torch.equal(along[n], b[n]) for n in b)
+    assert all(torch.equal(rest[n], f[n]) for n in b)
+
+
+def test_projection_onto_uses_chunks_like_one_inner_product():
+    torch.manual_seed(3)
+    delta, direction = torch.randn(3 * 2**23 + 5), torch.randn(3 * 2**23 + 5)
+    got = graft_parts.projection_onto(delta, direction)
+    coefficient = float((delta.double() * direction.double()).sum() / (direction.double() ** 2).sum())
+    assert torch.allclose(got, direction * coefficient, rtol=1e-6, atol=1e-9)
+
+
+def test_stored_numbers_of_checkpoint_kinds(pair):
+    base, _ = pair
+    total = sum(t.numel() for t in base.parameters())
+    for label in ("minus-0.5x-x", "projection-on-x", "without-projection-on-x"):
+        assert graft_parts.stored_numbers(graft_parts.parse_part(label), base) == total
