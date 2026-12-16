@@ -1,36 +1,45 @@
-"""Build a magnitude graft whose kept update is multiplied by a factor, and save it as a checkpoint.
+"""Build a graft whose kept update is multiplied by a factor, and save it as a checkpoint.
 
     theta = theta_base + c * m * delta
 
 delta = theta_ft - theta_base in fp32 (graft.weight_delta: fine-tuned fp32
 master weights minus the base weights upcast; the tied embedding / LM head is
-one tensor and counts once). m keeps exactly the global top k = round(f * N)
-entries by |delta|, from graft.magnitude_threshold and graft.graft_masks, with
-graft.py's tie rule. The graft is built in fp32 and cast to the base dtype
-(bf16), then saved with save_pretrained so that graft.load_ft and
-graft_parts.py --checkpoint NAME=PATH --parts checkpoint-NAME can load and
-score it.
+one tensor and counts once). The mask m keeps exactly k = round(f * N)
+entries and is one of:
+
+  magnitude  the global top k entries by |delta|, from
+             graft.magnitude_threshold and graft.graft_masks, with graft.py's
+             tie rule;
+  random     graft_parts.RandomSubset for --seed: the entries that
+             graft_parts.py's random-<f> and random-<f>-rescaled use, drawn
+             on the base model's device in named_parameters() order.
+
+The graft is built in fp32 and cast to the base dtype (bf16), then saved with
+save_pretrained so that graft.load_ft and graft_parts.py --checkpoint
+NAME=PATH --parts checkpoint-NAME can load and score it.
 
 The factor c is a number or "sum":
 
     c_sum = sum |delta| over all entries / sum |delta| over the kept entries,
 
 which gives the kept update the same total absolute size as the whole update.
-It is the magnitude counterpart of the 1/f that random-<f>-rescaled in
-graft_parts.py uses (DARE, Yu et al. 2024): for a uniformly random subset,
-1/f makes the expected sum of |c * m * delta| equal sum |delta|.
+For a uniformly random subset, the 1/f of random-<f>-rescaled (DARE, Yu et
+al. 2024) does the same in expectation.
 
 At c = 1 a kept entry takes the fine-tuned value itself, as
-graft.apply_graft(..., ft_model=ft) does, so the result equals that graft
-entry for entry; otherwise it takes base + c * delta.
+graft.apply_graft(..., ft_model=ft) does, so a magnitude graft equals that
+graft entry for entry. When c equals 1/f, the update is divided by f, as
+graft_parts.py does, so a random graft equals random-<f>-rescaled entry for
+entry. Otherwise a kept entry takes base + c * delta.
 
 The JSON written next to the checkpoint (--stats, default <out>/rescale.json):
-k, N, the |delta| threshold, c, the share of sum |delta| kept, the share of
-||delta||^2 kept, ||delta||, ||c * m * delta|| and its ratio to ||delta||
-(sums in float64).
+the mask type, the seed (random masks), k, N, the |delta| threshold
+(magnitude masks), c, the share of sum |delta| kept, the share of ||delta||^2
+kept, ||delta||, ||c * m * delta|| and its ratio to ||delta|| (sums in
+float64).
 
-    uv run --no-sync python code/rescale_magnitude_graft.py \\
-        --fraction 1e-2 --factor sum --out checkpoints/<date>-<name>
+    uv run --no-sync python code/rescale_graft.py \\
+        --mask magnitude --fraction 1e-2 --factor sum --out checkpoints/<date>-<name>
 """
 
 from __future__ import annotations
@@ -49,8 +58,10 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import evaluate_model  # noqa: E402
 import graft  # noqa: E402
+import graft_parts  # noqa: E402
 
-FT = "checkpoints/2026-11-18-qwen3-1.7b-medmcqa/fp32"
+FT = graft_parts.FT
+MASKS = ("magnitude", "random")
 
 
 def parse_factor(text: str) -> float | str:
@@ -63,10 +74,25 @@ def parse_factor(text: str) -> float | str:
     return value
 
 
-def update_sizes(deltas: dict[str, torch.Tensor], threshold: graft.Threshold) -> dict[str, float]:
+def mask_source(deltas: dict[str, torch.Tensor], base_model, fraction: float, mask: str, seed: int):
+    """(k, extra stats, a function yielding (name, bool mask) per tensor in deltas' order)."""
+    if mask == "magnitude":
+        threshold = graft.magnitude_threshold(deltas, fraction)
+        return threshold.k, {"threshold": asdict(threshold)}, lambda: graft.graft_masks(deltas, threshold)
+    if mask == "random":
+        params = dict(base_model.named_parameters())
+        if list(params) != list(deltas):
+            raise ValueError("deltas must list the base model's parameters in named_parameters() order")
+        device = next(iter(params.values())).device
+        subset = graft_parts.RandomSubset({n: p.shape for n, p in params.items()}, fraction, seed, device)
+        return subset.k, {"seed": seed}, lambda: ((n, subset.mask(n, d.device)) for n, d in deltas.items())
+    raise ValueError(f"mask must be one of {MASKS}, got {mask!r}")
+
+
+def update_sizes(deltas: dict[str, torch.Tensor], masks) -> dict[str, float]:
     """sum |delta| and ||delta||^2, over all entries and over the kept ones, accumulated in float64."""
     abs_all = abs_kept = sq_all = sq_kept = 0.0
-    for name, mask in graft.graft_masks(deltas, threshold):
+    for name, mask in masks:
         d = deltas[name]
         kept = d[mask]
         abs_all += float(torch.sum(d.abs(), dtype=torch.float64))
@@ -78,41 +104,46 @@ def update_sizes(deltas: dict[str, torch.Tensor], threshold: graft.Threshold) ->
 
 
 def rescaled_graft(base_model, ft_model, fraction: float, factor: float | str,
-                   deltas: dict[str, torch.Tensor] | None = None):
+                   deltas: dict[str, torch.Tensor] | None = None, mask: str = "magnitude",
+                   seed: int = graft_parts.SEED):
     """Return (model, stats): a copy of base_model plus c * mask * delta, built in fp32 and cast to the base dtype."""
     if deltas is None:
         deltas = graft.weight_delta(base_model, ft_model)
-    threshold = graft.magnitude_threshold(deltas, fraction)
-    sizes = update_sizes(deltas, threshold)
+    k, extra, masks = mask_source(deltas, base_model, fraction, mask, seed)
+    sizes = update_sizes(deltas, masks())
     if factor == "sum":
         if sizes["abs_kept"] == 0:
             raise ValueError("no update is kept; factor 'sum' is undefined")
         c = sizes["abs_all"] / sizes["abs_kept"]
     else:
         c = float(factor)
+    divide = fraction > 0 and c == 1 / fraction
 
     model = copy.deepcopy(base_model)
     params = dict(model.named_parameters())
     ft = dict(ft_model.named_parameters())
     with torch.no_grad():
-        for name, mask in graft.graft_masks(deltas, threshold):
+        for name, m in masks():
             p = params[name]
             b = p.float()
             if c == 1:
                 target = ft[name].detach().to(device=p.device, dtype=torch.float32)
+            elif divide:
+                target = b + deltas[name] / fraction
             else:
                 target = b + c * deltas[name]
-            p.copy_(torch.where(mask, target, b).to(p.dtype))
+            p.copy_(torch.where(m, target, b).to(p.dtype))
             del b, target
 
     delta_norm = math.sqrt(sizes["sq_all"])
     grafted_norm = c * math.sqrt(sizes["sq_kept"])
     stats = {
+        "mask": mask,
         "fraction": fraction,
         "factor": factor,
-        "k": threshold.k,
-        "total": threshold.total,
-        "threshold": asdict(threshold),
+        "k": k,
+        "total": sum(d.numel() for d in deltas.values()),
+        **extra,
         "c": c,
         "share_abs_kept": sizes["abs_kept"] / sizes["abs_all"] if sizes["abs_all"] else 0.0,
         "share_sq_kept": sizes["sq_kept"] / sizes["sq_all"] if sizes["sq_all"] else 0.0,
@@ -140,6 +171,8 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base", default="Qwen/Qwen3-1.7B")
     parser.add_argument("--ft", default=FT)
+    parser.add_argument("--mask", choices=MASKS, default="magnitude")
+    parser.add_argument("--seed", type=int, default=graft_parts.SEED, help="random mask seed")
     parser.add_argument("--fraction", type=float, required=True, help="share f of all N entries to keep")
     parser.add_argument("--factor", type=parse_factor, required=True, help='a positive number, or "sum"')
     parser.add_argument("--out", required=True, help="checkpoint directory to write")
@@ -152,12 +185,12 @@ def main(argv: list[str] | None = None) -> None:
     ft_model = graft.load_ft(args.ft, args.device)
     print(f"loaded base and ft in {time.time() - t0:.0f}s", flush=True)
     t0 = time.time()
-    model, stats = rescaled_graft(base_model, ft_model, args.fraction, args.factor)
+    model, stats = rescaled_graft(base_model, ft_model, args.fraction, args.factor, mask=args.mask, seed=args.seed)
     stats.update({"base": args.base, "ft": args.ft})
     path = save_checkpoint(model, args.out, stats, args.stats)
-    print(f"f={args.fraction} c={stats['c']:.4g}: k={stats['k']:,}, kept {stats['share_abs_kept']:.4f} of sum|delta| "
-          f"and {stats['share_sq_kept']:.4f} of ||delta||^2, norm ratio {stats['grafted_update_norm_ratio']:.4f}; "
-          f"built and saved in {time.time() - t0:.0f}s to {args.out} ({path})", flush=True)
+    print(f"{args.mask} f={args.fraction} c={stats['c']:.4g}: k={stats['k']:,}, kept {stats['share_abs_kept']:.4f} "
+          f"of sum|delta| and {stats['share_sq_kept']:.4f} of ||delta||^2, norm ratio "
+          f"{stats['grafted_update_norm_ratio']:.4f}; built and saved in {time.time() - t0:.0f}s to {path}", flush=True)
 
 
 if __name__ == "__main__":

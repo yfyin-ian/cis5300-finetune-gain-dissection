@@ -1,4 +1,4 @@
-"""Checks for rescale_magnitude_graft.py on tiny Qwen3 models, CPU only."""
+"""Checks for rescale_graft.py on tiny Qwen3 models, CPU only."""
 
 import importlib.util
 import json
@@ -19,7 +19,12 @@ graft = importlib.util.module_from_spec(spec)
 sys.modules["graft"] = graft  # dataclasses look the module up while building Threshold
 spec.loader.exec_module(graft)
 
-spec = importlib.util.spec_from_file_location("rescale_magnitude_graft", ROOT / "code" / "rescale_magnitude_graft.py")
+spec = importlib.util.spec_from_file_location("graft_parts", ROOT / "code" / "graft_parts.py")
+graft_parts = importlib.util.module_from_spec(spec)
+sys.modules["graft_parts"] = graft_parts  # dataclasses look the module up while building Part
+spec.loader.exec_module(graft_parts)
+
+spec = importlib.util.spec_from_file_location("rescale_graft", ROOT / "code" / "rescale_graft.py")
 rescale = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rescale)
 
@@ -120,6 +125,35 @@ def test_saved_checkpoint_round_trips_through_load_ft(pair, tmp_path):
         assert value.dtype == torch.float32
         assert torch.equal(value, saved[name].float()), name
     assert json.loads(stats_path.read_text())["k"] == stats["k"]
+
+
+@pytest.mark.parametrize("fraction", [0.1, 0.05, 0.01])
+def test_random_mask_with_inverse_fraction_equals_random_rescaled_part(pair, fraction):
+    base, ft = pair
+    part = graft_parts.parse_part(f"random-{fraction}-rescaled")
+    for seed in (5300, 5301):
+        expected = state(graft_parts.build_part(part, base, ft, seed=seed))
+        model, stats = rescale.rescaled_graft(base, ft, fraction, 1 / fraction, mask="random", seed=seed)
+        for name, value in state(model).items():
+            assert torch.equal(value, expected[name]), (seed, name)
+        assert (stats["mask"], stats["seed"]) == ("random", seed)
+        assert stats["k"] == graft_parts.random_k(stats["total"], fraction)
+
+
+def test_random_mask_keeps_the_random_part_entries_and_scales_them(pair):
+    base, ft = pair
+    deltas = graft.weight_delta(base, ft)
+    plain = state(graft_parts.build_part(graft_parts.parse_part("random-0.1"), base, ft))
+    model, stats = rescale.rescaled_graft(base, ft, 0.1, 3.0, mask="random")
+    b, out = state(base), state(model)
+    kept = sum(int((plain[n] != b[n]).sum()) for n in b)
+    for name in b:
+        moved = plain[name] != b[name]  # entries of random-0.1 whose bf16 value changed
+        expected = (b[name].float() + 3.0 * deltas[name]).to(torch.bfloat16)
+        assert torch.equal(out[name][moved], expected[moved]), name
+    assert 0 < kept <= stats["k"]
+    _, summed = rescale.rescaled_graft(base, ft, 0.1, "sum", mask="random")
+    assert summed["c"] == pytest.approx(1 / summed["share_abs_kept"], rel=1e-9)
 
 
 def test_parse_factor():
