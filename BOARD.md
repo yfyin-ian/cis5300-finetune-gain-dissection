@@ -41,17 +41,17 @@ Next: write up the non-medical fine-tune and the test scores of the twelve parts
 
 ## Lane: rescaled grafts
 
-Updated: 2026-12-16 06:52 (America/New_York)
+Updated: 2026-12-16 08:41 (America/New_York)
 
-Doing: three Slurm jobs on `gpu-xe9680q,gpuq` (one GPU each, the 40 GB A100 nodes excluded), under the rule fixed beforehand in `runs/2026-12-16-rescaled-grafts/selection-rule.md`. 29090180 scores eleven magnitude grafts with the kept update multiplied by c on dev (f = 1e-2: c = 2, 4, 8, 16, sum; f = 1e-1: c = 2, 4, sum; f = 1e-3: c = 4, 16, 64). 29090181 scores `random-1e-1-rescaled` and `random-1e-2-rescaled` with seeds 5301 and 5302, and `random-1e-3-rescaled` and `random-1e-4-rescaled` with seed 5300, on dev. 29090182 starts after both, writes `selection.json` and scores the chosen magnitude factor for f = 1e-2 and f = 1e-1 and both random budgets with seeds 5301 and 5302 on test. Logs are in `runs/2026-12-16-rescaled-grafts/logs/`. Each job keeps probe features in its own `/tmp/knowledge-probe-features-rescaled-grafts-<job id>/` (or under `/scr1/users/linr3/tmp/` when `/tmp` is short) and its checkpoints in `runs/2026-12-16-rescaled-grafts/build/job-<job id>/`, and removes both.
+Nothing running. Jobs 29090180 (magnitude dev), 29090181 (random dev), 29090182 (test under `runs/2026-12-16-rescaled-grafts/selection-rule.md`) and 29091055 (follow-up factor sweep for random subsets, dev only, decided after the first results; see `followup.md`) have finished. Results are in `runs/2026-12-16-rescaled-grafts/` (`dev/`, `dev-seed-*/`, `dev-followup/`, `test/`, `test-seed-*/`), logs in its `logs/`.
 
 Files this lane edits:
-- code/rescale_magnitude_graft.py, tests/test_rescale_magnitude_graft.py, docs/requirements/rescaled-grafts.md
+- code/rescale_graft.py, tests/test_rescale_graft.py, docs/requirements/rescaled-grafts.md
 - runs/2026-12-16-rescaled-grafts/, research/minimal-weight-subset/experiments/2026-12-16-rescaled-grafts/
 
 Runs only, no edits: code/graft_parts.py, code/graft.py, code/probe_knowledge.py, code/probe_grafts.py, code/evaluate_model.py, code/score.py.
 
-Next: when the jobs finish, write up `experiments/2026-12-16-rescaled-grafts/`.
+Next: write up `research/minimal-weight-subset/experiments/2026-12-16-rescaled-grafts/`.
 
 ## Messages
 
