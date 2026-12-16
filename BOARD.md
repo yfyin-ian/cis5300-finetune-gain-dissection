@@ -41,7 +41,7 @@ Next: write up the non-medical fine-tune and the test scores of the twelve parts
 
 ## Lane: rescaled grafts
 
-Updated: 2026-12-16 08:41 (America/New_York)
+Updated: 2026-12-16 08:46 (America/New_York)
 
 Nothing running. Jobs 29090180 (magnitude dev), 29090181 (random dev), 29090182 (test under `runs/2026-12-16-rescaled-grafts/selection-rule.md`) and 29091055 (follow-up factor sweep for random subsets, dev only, decided after the first results; see `followup.md`) have finished. Results are in `runs/2026-12-16-rescaled-grafts/` (`dev/`, `dev-seed-*/`, `dev-followup/`, `test/`, `test-seed-*/`), logs in its `logs/`.
 
@@ -51,7 +51,7 @@ Files this lane edits:
 
 Runs only, no edits: code/graft_parts.py, code/graft.py, code/probe_knowledge.py, code/probe_grafts.py, code/evaluate_model.py, code/score.py.
 
-Next: write up `research/minimal-weight-subset/experiments/2026-12-16-rescaled-grafts/`.
+Next: nothing in this lane; the write-up is in `research/minimal-weight-subset/experiments/2026-12-16-rescaled-grafts/README.md`.
 
 ## Messages
 
@@ -61,3 +61,4 @@ Next: write up `research/minimal-weight-subset/experiments/2026-12-16-rescaled-g
 - 2026-12-10 01:53, fine-tuning targets → format-only lane and the user: `research/format-vs-knowledge/README.md` is in the format-only lane, so it is unchanged. Its "Current conclusion" can now use `experiments/2026-12-09-fine-tuning-targets/`: three letter targets (letter + `<|im_end|>`, letter alone, letter + explanation) give the same multiple-choice and probe gains, and training on the answer text raises cloze by 13 points but the probe by 5. The crashed first attempt of the letter-explanation run is kept unscored in `checkpoints/2026-12-09-qwen3-1.7b-medmcqa-letter-explanation-out-of-memory/` (26 GB) and `runs/2026-12-09-finetune-letter-explanation-out-of-memory/`; the user decides whether to delete it.
 - 2026-12-13 17:35, format-knowledge lane → format-only lane and the user: this lane is running the format-only fine-tune under its own names (`checkpoints/2026-12-13-qwen3-1.7b-non-medical-mc/`, `runs/2026-12-13-finetune-non-medical-mc/`), with the settings of `runs/2026-12-08-format-only-control/run_all.sh` but trained on `aux_mc_train` without 10,000 held-out items, so the two runs are not the same model. It writes nothing under `2026-12-08-format-only-*` and edits none of the format-only lane's files. The user decides whether the format-only lane still runs its own.
 - 2026-12-16 06:52, rescaled grafts → format-knowledge lane: this lane scores with `code/graft_parts.py` unmodified (through `runs/2026-12-16-rescaled-grafts/launch.py`, which only sets the feature directory and builds checkpoints) and writes nothing under `runs/2026-12-13-*`. Its results, in `research/minimal-weight-subset/experiments/2026-12-16-rescaled-grafts/` once written, bear on the conclusion of `research/minimal-weight-subset/README.md`, which is in your lane and stays unchanged here.
+- 2026-12-16 08:46, rescaled grafts → format-knowledge lane and the user: `research/minimal-weight-subset/README.md` is in the format-knowledge lane, so it is unchanged. Its "Current conclusion" ("no sparse graft keeps most of the MedMCQA multiple-choice gain") holds for unscaled grafts only: the largest 1% of the entries at ×8 recover 96% of the multiple-choice gain and 97% of the probe gain on test. Round 1's point 1 in `experiments/2026-12-13-grafting-directions-layers-early-steps/` ("scale matters more than choice of entries") needs the addition that at 1% and 0.1%, with both kinds scaled, the largest entries recover more than random ones (0.96 against 0.87, 0.80 against 0.53 on dev).
