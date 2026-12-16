@@ -10,6 +10,8 @@ Next to the checkpoint (or at `--stats`) it writes `rescale.json`: the mask type
 
 The run `runs/2026-12-16-rescaled-grafts/` scores these grafts as `checkpoint-magnitude-<f>-x<c>` and `checkpoint-random-<f>-x<c>` through `launch.py` there, which gives each Slurm job its own probe feature directory, builds each checkpoint from the models `graft_parts.py` already holds (the random mask with the run's `--seed`), scores it and deletes it, and writes its `rescale.json` into the part directory. Random rescaled grafts with other seeds run through the same launcher with `--seed` and their own `--out-dir`.
 
+The results are in `research/minimal-weight-subset/experiments/2026-12-16-rescaled-grafts/`, where `make_figures.py` splits each graft into its part along and off the update and `item_analysis.py` does the error analysis.
+
 ## 规则
 
 - The magnitude factor scored on test is chosen on dev by the rule in `runs/2026-12-16-rescaled-grafts/selection-rule.md`, fixed on 2026-12-16 before any run: for f = 1e-2 and f = 1e-1 separately, the factor with the highest `medmcqa_dev` multiple-choice accuracy, ties to the smaller c. Seeds 5301 and 5302 of `random-1e-1-rescaled` and `random-1e-2-rescaled` are scored on test too; nothing at 1e-3 or 1e-4 is.
