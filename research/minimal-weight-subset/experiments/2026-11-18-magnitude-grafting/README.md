@@ -2,7 +2,7 @@
 
 Question: how much of the fine-tuning gain comes back when only the largest entries of the weight update, ranked by |theta_ft - theta_base|, are added to the base model?
 
-Conclusion: on MedMCQA multiple choice, magnitude grafting needs 10% of all parameters to recover 91% of the gain (dev and test alike); 1% recovers 31% and 0.1% recovers 6%. Panigrahi et al. (2023) reach 95% of fine-tuned accuracy at 0.01% on RoBERTa, but with a learned mask, SGD fine-tuning and a frozen embedding and LM head, so the two numbers do not measure the same thing. Cloze gains are near zero or negative on the medical sets, so cloze recovery there has no stable meaning.
+Conclusion: on MedMCQA multiple choice, magnitude grafting with the entries at their fine-tuned values needs 10% of all parameters to recover 91% of the gain (dev and test alike); 1% recovers 31% and 0.1% recovers 6%. Multiplying the kept update by 8 raises the 1% graft to 96% (`../2026-12-16-rescaled-grafts/`). Panigrahi et al. (2023) reach 95% of fine-tuned accuracy at 0.01% on RoBERTa, but with a learned mask, SGD fine-tuning and a frozen embedding and LM head, so the two numbers do not measure the same thing. Cloze gains are near zero or negative on the medical sets, so cloze recovery there has no stable meaning.
 
 ## Setup
 
@@ -102,7 +102,7 @@ Per-budget breakdowns, per tensor and per row, are in `runs/2026-11-18-graft-mag
 
 ## Conclusion
 
-Magnitude grafting recovers the MedMCQA multiple-choice gain only at large budgets: 0.91 at 10% of parameters on both dev and test, 0.31 at 1%. The selected graft also recovers the out-of-domain multiple-choice gain (0.99 on MedQA test, 1.11 on non-medical MMLU test, where it beats the fine-tuned model by 0.8 points) and the non-medical MMLU cloze gain (0.95 on test). The largest entries of the update sit in LM head rows of tokens that compete with the answer letters (` A`, `AAA`, `BAD`) and in early and middle layers; grafting 0.1% already raises the probability on A-D from 0.84 to 0.99 on MedMCQA dev, but that does not change which letter wins.
+With unscaled entries, magnitude grafting recovers the MedMCQA multiple-choice gain only at large budgets: 0.91 at 10% of parameters on both dev and test, 0.31 at 1%. The selected graft also recovers the out-of-domain multiple-choice gain (0.99 on MedQA test, 1.11 on non-medical MMLU test, where it beats the fine-tuned model by 0.8 points) and the non-medical MMLU cloze gain (0.95 on test). The largest entries of the update sit in LM head rows of tokens that compete with the answer letters (` A`, `AAA`, `BAD`) and in early and middle layers; grafting 0.1% already raises the probability on A-D from 0.84 to 0.99 on MedMCQA dev, but that does not change which letter wins.
 
 Fine-tuning barely changed cloze accuracy on the medical sets (MedMCQA +0.3 test, MedQA -1.0 test, both CIs include zero), so their cloze recovery, the planned knowledge score, has no usable value for this fine-tune: its CIs span [-14.3, 18.0] and [-6.0, 6.5] on test.
 
