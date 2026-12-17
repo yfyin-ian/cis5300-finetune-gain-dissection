@@ -16,7 +16,7 @@ Milestone 2 is submitted; its files in `deliverables/milestone-2/` are frozen.
 
 ## Next
 
-1. Final report (due Dec 17, 2026): the outline is in `deliverables/final/report.tex` with its PDF, in the ACL template. Each paragraph holds the claim it will make, and the tables and figures are in place. The user reviews it, then the full text is written.
+1. Final report (due Dec 17, 2026): the full text is in `deliverables/final/report.tex` with its PDF, 9 pages with the main body ending on page 7. The user and the team review it before it is submitted.
 2. Decide what the Panigrahi-setting result means for Milestone 3: it corrects the Milestone 2 comparison (their 0.01% does not carry over to Qwen3-1.7B on MedMCQA), and it shows their learned mask optimizing whatever the loss rewards first: the `<|im_end|>` format term of our loss, or the base model's overconfidence among the letters under theirs.
 3. Milestone 3 (Dec 7, 2026): one extension and draft slides.
 
