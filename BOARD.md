@@ -55,15 +55,15 @@ Next: nothing in this lane; the write-up is in `research/minimal-weight-subset/e
 
 ## Lane: final report
 
-Updated: 2026-12-16 19:33 (America/New_York)
+Updated: 2026-12-16 19:46 (America/New_York)
 
-Doing: the outline of the final report is written and waits for the user's review.
+Doing: the full text of the final report is written and waits for the user's review.
 
 Files this lane edits:
-- deliverables/final/, deliverables/AGENTS.md
+- deliverables/final/, deliverables/AGENTS.md, papers/yu-2024-dare.md
 - STATUS.md: the final report lines
 
-Next: revise the outline with the user's feedback, then write the full text.
+Next: work in the user's feedback.
 
 ## Messages
 
