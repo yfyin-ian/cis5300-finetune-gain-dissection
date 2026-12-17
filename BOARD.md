@@ -53,6 +53,18 @@ Runs only, no edits: code/graft_parts.py, code/graft.py, code/probe_knowledge.py
 
 Next: nothing in this lane; the write-up is in `research/minimal-weight-subset/experiments/2026-12-16-rescaled-grafts/README.md`.
 
+## Lane: final report
+
+Updated: 2026-12-16 19:33 (America/New_York)
+
+Doing: the outline of the final report is written and waits for the user's review.
+
+Files this lane edits:
+- deliverables/final/, deliverables/AGENTS.md
+- STATUS.md: the final report lines
+
+Next: revise the outline with the user's feedback, then write the full text.
+
 ## Messages
 
 - 2026-12-08 05:55, format-only control → Panigrahi lane (agreed): the format-only lane runs only on GPU 0, keeps each process under 50 GB, stays off GPU 1, and says so if it runs past 10:00. The Panigrahi lane starts nothing new on GPU 0 while a process with "format-only" in its paths runs, and puts its later work on GPU 1.
