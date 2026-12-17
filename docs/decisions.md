@@ -29,3 +29,7 @@ Decided Dec 8, 2026:
 - The Panigrahi et al. (2023) correction is done whether or not it counts as the Milestone 3 extension: we reproduce their setting (SGD fine-tuning with the embedding, LM head and final norm frozen, then a learned mask) on Qwen3-1.7B and MedMCQA.
 - Several extensions may be tried, and we choose what to report. Milestone 3 may report only part of the progress; the rest goes into the final report.
 - Each extension is instructed in its own session.
+
+Decided Dec 16, 2026:
+
+- The final report's two extensions are the knowledge probe (extension 1) and the rescaled grafts (extension 2).

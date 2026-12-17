@@ -1,0 +1,422 @@
+\documentclass[11pt]{article}
+\usepackage[preprint]{acl}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{xcolor}
+
+\graphicspath{{images/}}
+\newcommand{\thetapre}{\theta_{\text{pre}}}
+\newcommand{\thetaft}{\theta_{\text{ft}}}
+% Outline only: the length planned for a section.
+\newcommand{\target}[1]{{\noindent\small\itshape\color{gray}Planned length: #1\par}}
+
+\title{Dissecting an LLM's Performance Gain by Analyzing\\ the Fine-Tuning Weight Update}
+
+\author{Ian Yin \quad Vijay Chandar \quad Shane Murphy \quad Kidus Seyoum \\
+  University of Pennsylvania \\
+  CIS 5300, Fall 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Fine-tuning a language model on multiple-choice questions raises its benchmark score, but that score mixes knowledge with the ability to answer in the benchmark's format. We fine-tune Qwen3-1.7B on medical exam questions, which raises MedMCQA test accuracy from 46.1\% to 66.0\%, and ask what the gain consists of and which weights carry it. A linear probe that never sees the options' letters gains 13.6 points, and about 9 of them appear only on MedMCQA's own questions. Few weights are needed: the largest 1\% of the update's entries, multiplied by 8, recover 96\% of the accuracy gain and 97\% of the probe gain.
+\end{abstract}
+
+\section{Introduction}
+\target{450 words and Figure~\ref{fig:task}}
+
+\paragraph{The task.} Multiple-choice question answering is a standard way to measure what a language model knows. A higher score after fine-tuning can come from new knowledge or from learning to answer with a letter, and the benchmark cannot tell them apart.
+
+\paragraph{Why it matters.} \citet{jeong2024medical} find that medical LLMs rarely beat the general models they were adapted from once prompts are chosen fairly. If fine-tuning mostly teaches the format, that result is expected.
+
+\paragraph{Example.} Figure~\ref{fig:task} shows one question in the multiple-choice format, which needs the knowledge and the format, and in two formats without letters.
+
+\begin{figure}[t]
+\small
+\fbox{\begin{minipage}{0.94\columnwidth}
+\textbf{Multiple choice.} The model answers with a letter.\\[2pt]
+Supination and Pronation occurs at-\\
+A.~Wrist joint\quad B.~Radio-ulnar joints\\
+C.~Elbowjoint\quad D.~Midcarpaljont\\
+Output: \textbf{B}\\[4pt]
+\textbf{Cloze.} The model scores each option's text.\\[2pt]
+Question: Supination and Pronation occurs at-\\
+Answer: \textbf{Radio-ulnar joints}\\[4pt]
+\textbf{Probe.} A linear classifier reads the model's hidden state after the same text, one option at a time.
+\end{minipage}}
+\caption{One MedMCQA question (Anatomy, answer B, typos as in the dataset) in the three formats we score. Only the first shows the option list and the letters.}
+\label{fig:task}
+\end{figure}
+
+\paragraph{Formal definition.} An item is a question $q$, options $o_1,\dots,o_4$ and the index $y$ of the correct one. Fine-tuning turns $\thetapre$ into $\thetaft$ with update $\Delta = \thetaft - \thetapre$. For a score $s$, the gain is $G_s = s(\thetaft) - s(\thetapre)$. We ask two questions:
+\begin{enumerate}
+  \item[\textbf{Q1}] How much of the multiple-choice gain is knowledge and how much is answer format?
+  \item[\textbf{Q2}] How few entries of $\Delta$ are enough to recover the gain, and do they carry format, knowledge or both?
+\end{enumerate}
+
+\paragraph{Why we picked it.} Work on weight updates shows where a fine-tuned skill sits, and work on medical LLMs shows that the gain is doubtful. Neither asks what kind of ability the located weights hold.
+
+\paragraph{Findings.}
+\begin{itemize}
+  \item The format is learned in the first 20 of 2,103 steps and adds no accuracy. The knowledge score then rises with accuracy until the end.
+  \item Most of the knowledge gain is specific to MedMCQA's own questions and does not carry over to the US licensing exam.
+  \item A small graft fails because it moves the model too little. Scaled by 8, 1\% of the entries recover almost the whole gain, format and knowledge together.
+\end{itemize}
+
+\section{Related Work}
+\target{450 words; one paragraph for each of the first four papers}
+
+\paragraph{Skill localization \citep{panigrahi2023localization}.} They fine-tune RoBERTa-base with SGD on 13 classification tasks and learn a sparse mask over the update. Grafting at most 0.01\% of the parameters keeps at least 95\% of the fine-tuned accuracy on every task. This is our published baseline.
+
+\paragraph{Dropping and rescaling \citep{yu2024dare}.} DARE drops a random share $p$ of the update's entries and multiplies the rest by $1/(1-p)$. It removes 90\% of the update with little loss. At 99\%, a 70B math model still works while the 7B and 13B ones fail. Our second extension applies a factor to the largest entries instead.
+
+\paragraph{Dynamic weight grafting \citep{nief2026grafting}.} They graft weights at chosen token positions and components and trace newly learned facts to two pathways. The facts are synthetic and the answer format is fixed, so format and knowledge are not separated.
+
+\paragraph{Medical adaptation \citep{jeong2024medical}.} With prompts chosen per model and a significance test, 3-shot medical LLMs beat their base models in 12.1\% of model--dataset pairs and lose in 38.2\%.
+
+\paragraph{Other work.} Task vectors \citep{ilharco2023arithmetic} treat $\Delta$ as an object that can be scaled and added. MedCare \citep{liao2024medcare} separates format from knowledge by changing the training. Linear probes \citep{alain2017probes,azaria2023internal} read what a model's hidden states encode.
+
+\section{Experimental Design}
+\target{500 words, Tables~\ref{tab:data} and~\ref{tab:simple}, Equations~\ref{eq:acc} and~\ref{eq:recovery}}
+
+\subsection{Data}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+ & Train & Dev & Test & Words & A (\%) \\
+\midrule
+MedMCQA & 134,580 & 16,947 & 16,852 & 13.1 & 29.2 \\
+MedQA & -- & 1,000 & 1,273 & 119.6 & 27.7 \\
+MMLU (non-med.) & -- & 1,301 & 11,930 & 49.6 & 23.0 \\
+\bottomrule
+\end{tabular}
+\caption{Items per split. \emph{Words} is the mean question length and \emph{A} the share of items whose answer is A, both on the test split.}
+\label{tab:data}
+\end{table}
+
+\paragraph{Three question sets.} MedMCQA \citep{pal2022medmcqa}, from Indian medical entrance exams, is used for fine-tuning and evaluation. MedQA \citep{jin2021medqa}, from the US medical licensing exam, tests whether the medical gain carries over. MMLU without its ten medical and biology subjects \citep{hendrycks2021mmlu} tests what carries over to non-medical questions. Appendix~\ref{app:data} gives examples.
+
+\paragraph{Our MedMCQA split.} The official test split has no public answers. We pool the 187,005 labeled items, drop 17,773 duplicates and 853 items with conflicting answers, and split 80/10/10 so that a question never appears in two splits.
+
+\paragraph{Label skew.} MedMCQA's answers lean towards A (29.2\% of the test split).
+
+\subsection{Evaluation Metrics}
+
+\paragraph{Accuracy.} The standard metric on all three sets \citep{pal2022medmcqa,jin2021medqa,hendrycks2021mmlu}:
+\begin{equation}
+  \text{acc} = \frac{1}{n}\sum_{i=1}^{n} \mathbf{1}[\hat y_i = y_i].
+  \label{eq:acc}
+\end{equation}
+In multiple choice, $\hat y_i$ is the letter with the highest probability. In cloze, it is the option text with the highest log-probability per character \citep{gu2025olmes}.
+
+\paragraph{Gain recovery.} The share of the gain that a graft keeps \citep{panigrahi2023localization}; 0 is the base model and 1 the fine-tuned model:
+\begin{equation}
+  \text{recovery} = \frac{\text{acc}_{\text{graft}} - \text{acc}_{\text{pre}}}{\text{acc}_{\text{ft}} - \text{acc}_{\text{pre}}}.
+  \label{eq:recovery}
+\end{equation}
+
+\paragraph{Uncertainty and selection.} Intervals are 95\% bootstrap intervals, paired for differences and recoveries \citep{efron1993bootstrap,koehn2004significance}. Every setting is chosen on dev.
+
+\subsection{Simple Baseline}
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Test accuracy (\%) & MedMCQA & MedQA & MMLU \\
+\midrule
+Always A & 29.3 & 27.7 & 23.0 \\
+Random & 25.0 & 25.4 & 25.1 \\
+Base model & 46.1 & 42.7 & 52.5 \\
+\bottomrule
+\end{tabular}
+\caption{Simple baselines and the untouched Qwen3-1.7B in the multiple-choice format.}
+\label{tab:simple}
+\end{table}
+
+\paragraph{Majority class.} Always answering A beats random only on MedMCQA (Table~\ref{tab:simple}). The untouched model is well above both.
+
+\section{Experimental Results}
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{@{}lrccccc@{}}
+\toprule
+ & Entries & \multicolumn{4}{c}{Test} & Dev \\
+\cmidrule(lr){3-6}\cmidrule(l){7-7}
+System & kept & MedMCQA (recovery) & MedQA & MMLU & MedMCQA probe (recovery) & MedMCQA \\
+\midrule
+Always A & -- & 29.3 & 27.7 & 23.0 & -- & 28.8 \\
+Base model & 0 & 46.1 (0) & 42.7 & 52.5 & 40.6 (0) & 46.7 \\
+Fine-tuned & 100\% & 66.0 (1) & 51.3 & 59.2 & 54.2 (1) & 66.1 \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Published baseline: magnitude grafting}} \\
+Largest 10\% & 10\% & 64.2 (0.91) & 51.2 & 60.0 & 51.7 (0.81) & 64.3 \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Extension 2: rescaled grafts}} \\
+\textbf{Largest 1\%, $\times 8$} & \textbf{1\%} & \textbf{65.2 (0.96)} & \textbf{51.3} & \textbf{58.5} & \textbf{53.8 (0.97)} & \textbf{65.4} \\
+Random 1\%, $\times 100$ & 1\% & 63.8 (0.89) & 49.0 & 57.4 & 51.3 (0.79) & 63.6 \\
+Largest 10\%, $\times 2$ & 10\% & 65.6 (0.98) & 50.2 & 59.1 & 54.2 (1.00) & 65.8 \\
+Random 10\%, $\times 10$ & 10\% & 65.9 (0.99) & 50.5 & 59.1 & 53.9 (0.98) & 65.8 \\
+\bottomrule
+\end{tabular}
+\caption{Main results: accuracy in percent, with the share of the fine-tuning gain recovered in parentheses. All columns are multiple choice except the probe column, which is the knowledge score of Section~\ref{sec:probe}. Random rows are means over three seeds. With 1\% of the entries, the scaled graft beats the 10\% graft of the published baseline on MedMCQA by 1.0 point ([0.5, 1.5]).}
+\label{tab:main}
+\end{table*}
+
+\subsection{Published Baseline: Fine-Tuning and Magnitude Grafting}
+\target{300 words and the first rows of Table~\ref{tab:main}}
+
+\paragraph{Fine-tuning.} Qwen3-1.7B \citep{qwen2025qwen3} with thinking off, all parameters, one epoch, loss on the answer letter and the end-of-turn token. Accuracy rises by 19.9 points on MedMCQA, 8.6 on MedQA and 6.7 on non-medical MMLU.
+
+\paragraph{Magnitude grafting.} A graft adds the $k$ largest entries of $\Delta$ to the base model:
+\begin{equation}
+  \theta_{\text{graft}} = \thetapre + m \odot \Delta,
+  \label{eq:graft}
+\end{equation}
+where $m_j$ is 1 if $|\Delta_j|$ is among the $k$ largest and 0 otherwise.
+On dev, 0.001\%, 0.01\%, 0.1\%, 1\% and 10\% of the entries recover 0.00, 0.00, 0.06, 0.31 and 0.91 of the gain.
+
+\paragraph{Against the original paper.} They need at most 0.01\% of the parameters; we need 10\%. The numbers are not directly comparable: their model is RoBERTa-base, their tasks are classification, they train with SGD and they learn the mask.
+
+\paragraph{Their setting on our task.} We repeated their SGD fine-tuning and their learned mask. The fine-tuned model reaches 62.4 on test, and the learned mask 39.5, below the base model's 46.1. With their letters-only loss, the best learned mask keeps 78\% of the fine-tuned accuracy on dev (49.2). Their 95\% is a ratio of accuracies, and on MedMCQA the untouched base model already scores 0.74 on it, so we report recovery instead. Details are in Appendix~\ref{app:learned}.
+
+\subsection{Extension 1: A Linear Probe as the Knowledge Score}
+\label{sec:probe}
+\target{400 words, Table~\ref{tab:probe}, Figures~\ref{fig:probe} and~\ref{fig:steps}}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.82\textwidth]{probe_setup.png}
+\caption{The knowledge probe. The model reads the question with one candidate answer at a time, without the option list or the letters. A linear layer on the hidden state of the last token scores the four candidates, and the highest score is the prediction.}
+\label{fig:probe}
+\end{figure*}
+
+\paragraph{Why.} Cloze was our planned knowledge score. It is near chance on the base model (32.9\%) and does not move with fine-tuning ($+0.3$), so it cannot show a knowledge gain.
+
+\paragraph{Method.} Figure~\ref{fig:probe}. With $h(q,o_j)$ the hidden state after option $j$, centered over the four options and standardized,
+\begin{equation}
+  p(j \mid q) = \frac{\exp\big(w^\top h(q,o_j)\big)}{\sum_{k=1}^{4}\exp\big(w^\top h(q,o_k)\big)}.
+  \label{eq:probe}
+\end{equation}
+Each model gets its own probe, and its layer and penalty are chosen on dev.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+ & & & \multicolumn{2}{c}{Fine-tuned on} \\
+\cmidrule(lr){4-5}
+Test set & Score & Base & MedMCQA & Non-med. \\
+\midrule
+MedMCQA & MC & 46.1 & 66.0 (+19.9) & 49.3 (+3.1) \\
+ & Cloze & 32.9 & 33.1 (+0.3) & -- \\
+ & Probe & 40.6 & 54.2 (+13.6) & 43.4 (+2.8) \\
+MedQA & MC & 42.7 & 51.3 (+8.6) & 46.0 (+3.3) \\
+ & Probe & 38.4 & 43.1 (+4.7) & -- \\
+MMLU & MC & 52.5 & 59.2 (+6.7) & 59.8 (+7.3) \\
+ & Probe & 49.0 & 52.8 (+3.8) & -- \\
+\bottomrule
+\end{tabular}
+\caption{Test accuracy in percent, with the gain over the base model in parentheses. \emph{Non-med.} is the same fine-tuning on 88,317 non-medical multiple-choice questions. MC is multiple choice.}
+\label{tab:probe}
+\end{table}
+
+\paragraph{Result.} The probe gains 13.6 points on MedMCQA ([12.8, 14.5]; Table~\ref{tab:probe}). It gains 4.7 on MedQA and 3.8 on non-medical MMLU, so about 9 points appear only on MedMCQA's own questions.
+
+\paragraph{Control: format without medicine.} Fine-tuning on non-medical questions reproduces the whole MMLU gain (7.3 against 6.7) but only 16\% of the MedMCQA gain. The rest needs the medical questions.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{probe_along_finetune.png}
+\caption{MedMCQA dev accuracy (top) and the probability on the letters A--D (bottom) along the fine-tune. In the shaded first 20 steps the letters take all the probability while the probe stays flat.}
+\label{fig:steps}
+\end{figure}
+
+\paragraph{Format first, knowledge after.} Figure~\ref{fig:steps}: by step 20 the probability on A--D has gone from 0.84 to 1.00 and the probe has not moved. After that the probe and the accuracy rise together.
+
+\paragraph{Varying the training target.} Trained on the answer's text instead of its letter, the model gains 12.9 in cloze, 3.2 in multiple choice and 5.6 on the probe (dev). Cloze and multiple choice each reward the format the model was trained in; the probe registers both. Appendix~\ref{app:targets} has the table.
+
+\paragraph{Is it knowledge?} Without the question the probe gains 0.7 points, so its gain depends on reading the question. Questions such as ``all of the above'' need the whole list, which the probe does not see.
+
+\subsection{Extension 2: Rescaled Grafts}
+\label{sec:rescaled}
+\target{400 words, Table~\ref{tab:main}, Figures~\ref{fig:share} and~\ref{fig:along}}
+
+\paragraph{Why.} The baseline recovers little with 1\% of the entries. Either too few entries are kept, or the kept ones move the model too little.
+
+\paragraph{Method.} We multiply the kept entries by a factor, $\theta = \thetapre + c\,(m \odot \Delta)$, for the largest entries and for random ones. Random entries with $c$ equal to one over the share kept are DARE. The factor is chosen on dev.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{recovery_by_share_kept.png}
+\caption{Share of the multiple-choice gain recovered on MedMCQA dev against the share of entries kept. Each solid point is the best factor tried, printed beside it. The dashed line is the published baseline.}
+\label{fig:share}
+\end{figure}
+
+\paragraph{Result.} The largest 1\% at $\times 8$ recover 0.96 of the gain on test ([0.94, 0.98]), against 0.91 for the baseline's 10\% (Table~\ref{tab:main}).
+
+\paragraph{Varying the factor.} For the largest 1\%, factors of 1, 2, 4, 8 and 16 recover 0.31, 0.56, 0.83, 0.96 and 0.60 on dev.
+
+\paragraph{Which entries matter only when few are kept.} At the best factor, the largest and the random entries recover 0.99 and 0.98 at 10\%, 0.96 and 0.87 at 1\%, and 0.80 and 0.53 at 0.1\% (Figure~\ref{fig:share}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{recovery_along_update.png}
+\caption{Recovery on MedMCQA dev against how far a graft moves the model along $\Delta$. The line is the whole update scaled by one number. Hollow marks are grafts whose part pointing off $\Delta$ is at least 4.9 times the size of $\Delta$.}
+\label{fig:along}
+\end{figure}
+
+\paragraph{Why scaling works.} What counts is how far the graft moves the model along $\Delta$ (Figure~\ref{fig:along}). The unscaled 1\% covers 13\% of that distance, and $\times 8$ brings it to 102\%. Random entries need $\times 100$ and add much more movement in other directions.
+
+\paragraph{Format and knowledge come together, and separate by depth.} Grafts of the largest entries recover both gains, 0.96 in accuracy and 0.97 on the probe. Split by layer, the two come apart: the update of layers 19--27 alone moves the probability to the letters and adds no accuracy or knowledge. Subtracting it from the update of layers 0--18 keeps 0.94 of the accuracy gain and all of the probe gain (Appendix~\ref{app:depth}).
+
+\subsection{Error Analysis}
+\target{300 words, Tables~\ref{tab:errors} and~\ref{tab:examples}}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+ & Share of & \multicolumn{2}{c}{Accuracy (\%)} \\
+\cmidrule(l){3-4}
+Error type & errors (\%) & 1\% & 1\%, $\times 8$ \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{By source}} \\
+Fine-tuned model, same answer & 75.8 & & \\
+Both wrong, different answers & 10.7 & & \\
+Introduced by the graft & 13.6 & & \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{By question type}} \\
+Self-contained & 58.3 & 52.9 & 65.4 \\
+``Which of the following'' & 13.1 & 53.0 & 65.6 \\
+Negated (``except'', ``not'') & 20.4 & 50.7 & 65.0 \\
+``All of the above'' & 8.2 & 55.3 & 65.8 \\
+\bottomrule
+\end{tabular}
+\caption{The 5,865 errors of our best sparse graft (largest 1\%, $\times 8$) on the 16,947 MedMCQA dev items, by source and by question type, with the accuracy of the same graft unscaled.}
+\label{tab:errors}
+\end{table}
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{@{}p{0.19\textwidth}p{0.33\textwidth}p{0.17\textwidth}p{0.11\textwidth}p{0.09\textwidth}@{}}
+\toprule
+ & Question & Correct answer & Unscaled & $\times 8$ \\
+\midrule
+Fixed by scaling & In lymphoplasmacytoid lymphoma which of the following monoclonal immunoglobulin is seen? & IgM & IgA & IgM \\
+\addlinespace
+Broken, introduced by the graft & Transport of the cholesterol from peripheral tissue to liver is through & HDL & HDL & LDL \\
+\addlinespace
+Broken, as in the fine-tuned model & Irreversible ototoxicity is caused by & Cisplatin & Cisplatin & Bleomycin \\
+\addlinespace
+Wrong in both & Chymotrypsin cleaves carbonyl terminal of & All of these & Tyrosine & Phenyl\-alanine \\
+\bottomrule
+\end{tabular}
+\caption{MedMCQA dev items that the largest 1\% of the update answers differently with and without the factor, and one that both miss.}
+\label{tab:examples}
+\end{table*}
+
+\paragraph{Where the errors come from.} 76\% of the graft's errors are the fine-tuned model's own wrong answers. The graft introduces 14\% (Table~\ref{tab:errors}).
+
+\paragraph{Error types.} Errors spread over question types in proportion to their size. Subjects differ more: Dental (52.6\%) and Anatomy (57.8\%) are the weakest, Microbiology (72.8\%) and Pharmacology (72.1\%) the strongest.
+
+\paragraph{Against the unscaled graft.} Scaling fixes 3,548 items and breaks 1,396. Table~\ref{tab:examples} shows examples.
+
+\section{Conclusions}
+\target{250 words}
+
+\paragraph{What the gain is.} Moving the probability to the letters happens at once and adds no accuracy. Training on the format alone gives 16\% of the MedMCQA gain; the rest needs medical questions. About 9 of the 13.6 points on the probe do not carry over to another medical exam.
+
+\paragraph{Where it is.} 1\% of the update is enough if it is scaled. Small unscaled grafts fail because they move the model too little.
+
+\paragraph{State of the art.} Our goal is to explain a gain, and a 1.7B model is far from the strongest medical models. Published MedMCQA results use the official test split, whose answers are hidden, so they are not on the same items as ours.
+
+\paragraph{Limits.} One model, one fine-tuning run and one exam. The link between recovery and movement along $\Delta$ was found after the results were in, so it still has to be tested on new grafts.
+
+\section*{Acknowledgements}
+Our project mentor and the course staff.
+
+\bibliography{references}
+
+\appendix
+
+\section{Data Examples}
+\label{app:data}
+One dev item each from MedQA and non-medical MMLU:
+
+\begin{quote}\small
+\textbf{MedQA.} A 35-year-old male is found to be infected with an HIV strain resistant to saquinavir and zidovudine. Which of the following best explains the drug resistance observed in this patient? A.~HIV evasion of host response\quad B.~pol mutation\quad C.~env mutation\quad D.~HBV co-infection\quad Answer: B
+
+\textbf{MMLU, high school macroeconomics.} If the reserve requirement is 2 percent then the money multiplier is A.~5\quad B.~5 percent\quad C.~50\quad D.~50 percent\quad Answer: C
+\end{quote}
+
+\section{The Setting of Panigrahi et al.\ on MedMCQA}
+\label{app:learned}
+The SGD settings, the learned-mask procedure and the dev results for both losses.
+
+\section{Training Targets}
+\label{app:targets}
+
+\begin{table}[!ht]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Trained on & MC & Cloze & Probe \\
+\midrule
+Base model & 46.7 & 33.5 & 42.0 \\
+Letter & 66.1 (+19.4) & 34.1 (+0.6) & 55.1 (+13.1) \\
+Answer text & 49.9 (+3.2) & 46.4 (+12.9) & 47.5 (+5.6) \\
+\bottomrule
+\end{tabular}
+\caption{MedMCQA dev accuracy in percent after fine-tuning on the same items with two targets, with the gain over the base model in parentheses.}
+\label{tab:targets}
+\end{table}
+
+\section{Splitting the Update by Depth}
+\label{app:depth}
+
+\begin{table}[!ht]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+ & Probability & \multicolumn{2}{c}{Recovery} \\
+\cmidrule(l){3-4}
+Part of the update & on A--D & MC & Probe \\
+\midrule
+None (base model) & 0.84 & 0 & 0 \\
+All (fine-tuned) & 1.00 & 1 & 1 \\
+Layers 0--15 & 1.00 & 0.97 & 0.97 \\
+Layers 19--27 & 1.00 & $-0.02$ & 0.00 \\
+Layers 0--18 minus 19--27 & 0.79 & 0.94 & 1.00 \\
+\bottomrule
+\end{tabular}
+\caption{Grafting whole layers instead of single entries, on MedMCQA test. The last row adds the update of layers 0--18 and subtracts that of layers 19--27.}
+\label{tab:depth}
+\end{table}
+
+\end{document}
